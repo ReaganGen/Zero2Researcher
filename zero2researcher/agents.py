@@ -1,38 +1,53 @@
-"""第19周 AI Agents 的工具包部分：工具、离线语料、评测集、判分，以及一个与 Claude SDK 同构的 MockLLM。
+"""Week 19 (AI agents) toolkit: tools, offline corpus, evaluation set, grading, and a MockLLM
+with the same interface as the Claude SDK.
 
-课程要教的（ReAct 循环、固定步骤的 workflow、评测与失败分析）由学习者自己写；
-这里只放"课程不教但绕不开"的部分：
+What the course teaches (the ReAct loop, the fixed-step workflow, evaluation and failure analysis)
+learners write themselves. This module holds only the parts the course doesn't teach but can't do
+without:
 
-- 工具：``calculator``（AST 安全求值）、``wiki_search`` / ``wiki_lookup``（离线维基摘要），
-  以及 ``live_wiki_summary``（联网版，必须带 User-Agent；只在学习者自己选择时使用，CI 不调用）。
-- 工具定义：``CALCULATOR_TOOL`` 等 JSON 常量（``input_schema`` + ``additionalProperties: False``）。
-- 评测：``load_eval()``（20 道题）、``normalize_answer`` / ``is_correct`` / ``grade``（答案规范化后判分）。
-- 后端：``MockLLM``（确定性的脚本化"模型"，CI 与无密钥时使用）与 ``make_backend()``。
+- Tools: ``calculator`` (safe AST evaluation), ``wiki_search`` / ``wiki_lookup`` (offline Wikipedia
+  summaries), and ``live_wiki_summary`` (the online version; it must send a User-Agent; used only
+  when a learner chooses to, never in CI).
+- Tool definitions: the JSON constants ``CALCULATOR_TOOL`` etc. (``input_schema`` +
+  ``additionalProperties: False``).
+- Evaluation: ``load_eval()`` (20 questions), ``normalize_answer`` / ``is_correct`` / ``grade``
+  (grading after answer normalization).
+- Backends: ``MockLLM`` (a deterministic scripted "model", used in CI and when there is no API key)
+  and ``make_backend()``.
 
-MockLLM 的 ``create(model=..., max_tokens=..., messages=..., tools=..., system=...)`` 返回的对象与
-``anthropic.Anthropic().messages.create(...)`` 的返回值同构：``.content`` 是块列表（``thinking`` /
-``text`` / ``tool_use``，tool_use 块有 ``.id`` ``.name`` ``.input``），``.stop_reason``，
-``.usage.input_tokens`` / ``.usage.output_tokens``。所以同一个循环既能接 MockLLM，也能接真实 Claude。
+MockLLM's ``create(model=..., max_tokens=..., messages=..., tools=..., system=...)`` returns an object
+with the same shape as the return value of ``anthropic.Anthropic().messages.create(...)``: ``.content``
+is a list of blocks (``thinking`` / ``text`` / ``tool_use``; tool_use blocks have ``.id``, ``.name``,
+``.input``), plus ``.stop_reason`` and ``.usage.input_tokens`` / ``.usage.output_tokens``. So the same
+loop works with MockLLM and with the real Claude.
 
-MockLLM 对请求的处理尽量与真实 SDK + API 一致（依据官方文档与 SDK 2.3.0，未用真实密钥实测）：
+MockLLM handles requests as closely as it can to the real SDK + API (based on the official docs and
+SDK 2.3.0; not tested against the real API with a key):
 
-- 真实 SDK 本地就会拒绝的（SDK 2.x 的 ``create()`` 没有 temperature / top_p / top_k，拼错的参数名）
-  → 抛 ``TypeError``，请求根本不会发出；
-- 真实 API 会返回 HTTP 400 的（经 ``extra_body`` 塞进去的采样参数、强制 tool_choice、关闭思考或
-  budget_tokens、assistant 预填、tool_use 缺 tool_result、tool_result 不在最前、改写已发出的历史使
-  thinking 块失效）→ 抛 ``MockBadRequestError``；装了 anthropic 时它是 ``anthropic.BadRequestError``
-  的子类，所以 ``except anthropic.BadRequestError`` 对两种后端都适用；
-- 真实 API 接受、但不推荐的写法（相邻的同角色消息——API 会把它们合并成一轮；同一轮的 tool_result 拆成
-  几条 user 消息——模型以后会更少并行调用；回传时删掉 thinking 块——模型丢掉之前的推理）→ 照样接受，
-  只发出一次 ``MockLLMWarning`` 提醒。
+- What the real SDK already rejects locally (SDK 2.x's ``create()`` has no temperature / top_p /
+  top_k; misspelled parameter names) -> ``TypeError``, and the request is never sent;
+- What the real API answers with HTTP 400 (sampling parameters smuggled in through ``extra_body``,
+  a forced tool_choice, disabling thinking or setting budget_tokens, assistant prefill, a tool_use
+  without a tool_result, a tool_result that isn't first, rewriting history that was already sent so
+  that thinking blocks become invalid) -> ``MockBadRequestError``. When anthropic is installed it is
+  a subclass of ``anthropic.BadRequestError``, so ``except anthropic.BadRequestError`` works for both
+  backends;
+- What the real API accepts but doesn't recommend (adjacent messages with the same role, which the
+  API merges into one turn; one turn's tool_results split across several user messages, which makes
+  the model call tools in parallel less often later; thinking blocks dropped when sending the reply
+  back, which makes the model lose its earlier reasoning) -> accepted as is, with a single
+  ``MockLLMWarning``.
 
-请求里设了 ``thinking={"type": "adaptive", "display": "summarized"}`` 时，MockLLM 的 thinking 块里会有
-一句演示用的推理摘要（对应真实 API 的 summarized 显示）；不设时与真实 API 的默认（omitted）一样是空字符串。
+When a request sets ``thinking={"type": "adaptive", "display": "summarized"}``, MockLLM's thinking
+blocks hold a one-sentence demo summary of its reasoning (like the real API's summarized display);
+without it they are empty strings, like the real API's default (omitted).
 
-MockLLM 只认识 ``agent_eval.json`` 里的 20 道题：每题有一段预写的轨迹（按对话进行到第几步返回下一个
-tool_use 或最终答案），并支持故障注入（提前结束、选错工具、参数错误、幻觉、格式不匹配，以及死循环、
-拒答、被截断），供失败分析教学。它的 token 数是按字符数估算的模拟值，
-**它的准确率是剧本写出来的，不代表任何真实模型的能力**。
+MockLLM knows only the 20 questions in ``agent_eval.json``. Each has a pre-written trajectory (which
+tool_use or final answer to return at each step of the conversation), and supports fault injection
+(early stop, wrong tool, bad arguments, hallucination, format mismatch, plus an endless loop, a
+refusal, and truncation) for teaching failure analysis. Its token counts are simulated estimates
+based on character counts, and **its accuracy is written into the script; it says nothing about
+the ability of any real model**.
 """
 import ast
 import copy
@@ -52,20 +67,22 @@ import warnings
 from functools import lru_cache
 from importlib import resources
 
-if importlib.util.find_spec("anthropic") is not None:     # 只为了让 MockBadRequestError 成为
-    import anthropic as _anthropic                         # anthropic.BadRequestError 的子类
+from . import tr
+
+if importlib.util.find_spec("anthropic") is not None:     # only so that MockBadRequestError can be
+    import anthropic as _anthropic                         # a subclass of anthropic.BadRequestError
     try:
-        import httpx2 as _httpx                            # anthropic 1.x / 2.x 基于 httpx2
-    except ImportError:                                    # pragma: no cover —— 旧版 SDK 基于 httpx
+        import httpx2 as _httpx                            # anthropic 1.x / 2.x are built on httpx2
+    except ImportError:                                    # pragma: no cover -- older SDKs use httpx
         import httpx as _httpx
-else:                                                      # pragma: no cover —— 没装 anthropic 时退化为普通异常
+else:                                                      # pragma: no cover -- without anthropic: a plain exception
     _anthropic = _httpx = None
 
 MODEL = "claude-opus-5-5"
-"""课程默认模型（Claude Opus 5.5）。请求里不要传 temperature / top_p / top_k，也不要强制 tool_choice。"""
+"""The course's default model (Claude Opus 5.5). Don't pass temperature / top_p / top_k in requests, and don't force tool_choice."""
 
 # ---------------------------------------------------------------------------
-# 数据文件
+# Data files
 # ---------------------------------------------------------------------------
 
 
@@ -86,10 +103,11 @@ def _wiki_raw():
 
 
 def load_eval():
-    """返回 20 道评测题（list of dict）：id、type（"arithmetic" / "lookup"）、question、gold、
-    aliases、tol、source（维基条目标题列表）、evidence、min_tool_calls 等字段。
+    """Return the 20 evaluation questions (list of dict) with fields such as id, type ("arithmetic" /
+    "lookup"), question, gold, aliases, tol, source (list of Wikipedia article titles), evidence,
+    and min_tool_calls.
 
-    返回的是副本，不含 MockLLM 的剧本（剧本只在 MockLLM 内部使用）。
+    Returns a copy without MockLLM's script (the script is used only inside MockLLM).
     """
     items = copy.deepcopy(_eval_raw()["items"])
     for it in items:
@@ -98,13 +116,14 @@ def load_eval():
 
 
 def load_wiki():
-    """离线维基语料：list of {"title", "summary", "url"}（英文维基百科条目的简短改写，按 CC BY-SA 4.0 发布；
-    署名与改写说明见 wiki_snippets.json 的 license 字段）。"""
+    """The offline Wikipedia corpus: list of {"title", "summary", "url"} (short rewrites of English
+    Wikipedia articles, released under CC BY-SA 4.0; attribution and a note on the changes are in the
+    license field of wiki_snippets.json)."""
     return copy.deepcopy(_wiki_raw()["articles"])
 
 
 # ---------------------------------------------------------------------------
-# 工具 1：安全计算器
+# Tool 1: a safe calculator
 # ---------------------------------------------------------------------------
 
 _BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
@@ -127,7 +146,7 @@ def _eval_node(node):
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
             raise ValueError(f"only numbers are allowed, found {node.value!r}")
         if isinstance(node.value, float) and not math.isfinite(node.value):
-            raise ValueError("number is too large")                  # 例如 1e999 被解析成 inf
+            raise ValueError("number is too large")                  # e.g. 1e999 parses as inf
         return _check_size(node.value)
     if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
         left, right = _eval_node(node.left), _eval_node(node.right)
@@ -161,12 +180,14 @@ def _format_number(x):
 
 
 def calculator(expression: str) -> str:
-    """安全地计算一个算术表达式，返回结果的字符串（如 "14"、"21.3076923077"）。
+    """Safely evaluate an arithmetic expression and return the result as a string (e.g. "14",
+    "21.3076923077").
 
-    只允许数字、+ - * / **、一元正负号与括号；用 ast 解析后逐节点求值，**从不调用 eval**，
-    所以 ``__import__('os')``、变量名、函数调用、属性访问一律被拒绝。任何错误（包括溢出、
-    ``0 ** -1`` 这类除零）都统一抛出 ValueError（在 Agent 循环里应捕获它，作为 is_error 的
-    tool_result 返回给模型）。
+    Only numbers, + - * / **, unary plus/minus, and parentheses are allowed. The expression is parsed
+    with ast and evaluated node by node, **never with eval**, so ``__import__('os')``, variable names,
+    function calls, and attribute access are all rejected. Every error (including overflow and
+    division by zero such as ``0 ** -1``) raises ValueError (catch it in the agent loop and send it
+    back to the model as a tool_result with is_error).
     """
     if not isinstance(expression, str):
         raise ValueError(f"expression must be a string, got {type(expression).__name__}")
@@ -181,12 +202,12 @@ def calculator(expression: str) -> str:
         raise ValueError(f"not a valid arithmetic expression: {expression!r}") from None
     try:
         return _format_number(_eval_node(tree))
-    except ArithmeticError as e:                    # OverflowError、ZeroDivisionError 等
+    except ArithmeticError as e:                    # OverflowError, ZeroDivisionError, ...
         raise ValueError(f"arithmetic error: {e}") from None
 
 
 # ---------------------------------------------------------------------------
-# 工具 2、3：离线维基检索
+# Tools 2 and 3: offline Wikipedia search
 # ---------------------------------------------------------------------------
 
 _STOPWORDS = set("""a an the of in on at and or for to is was were be been by with from as that this
@@ -215,10 +236,12 @@ def _format_article(a):
 
 
 def wiki_search(query: str, k: int = 3) -> str:
-    """在离线维基摘要上做关键词检索，返回最匹配的至多 k 篇（"标题: 摘要"，每篇一段，最相关的在前）。
+    """Keyword search over the offline Wikipedia summaries. Returns the best k matches at most
+    ("Title: summary", one paragraph each, most relevant first).
 
-    打分：查询词（去掉停用词）出现在标题里记 2 倍、出现在摘要里记 1 倍，再乘以该词的 IDF。
-    没有任何命中时返回一句 "No results ..."（这不是错误，模型应换关键词再搜）。
+    Scoring: each query word (stop words removed) counts 2x if it appears in the title and 1x if it
+    appears in the summary, times that word's IDF. With no hits at all it returns "No results ..."
+    (not an error; the model should search again with different keywords).
     """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string")
@@ -236,7 +259,7 @@ def wiki_search(query: str, k: int = 3) -> str:
 
 
 def wiki_lookup(title: str) -> str:
-    """按**确切标题**（大小写不敏感）返回一篇条目的摘要；找不到时抛出 ValueError。"""
+    """Return the summary of one article by its **exact title** (case-insensitive); raise ValueError if there is none."""
     if not isinstance(title, str) or not title.strip():
         raise ValueError("title must be a non-empty string")
     want = title.strip().lower().replace("_", " ")
@@ -247,15 +270,17 @@ def wiki_lookup(title: str) -> str:
 
 
 DEFAULT_USER_AGENT = "Zero2ResearcherCourse/1.0 (educational use)"
-"""通用的课程标识，不含任何个人信息。按维基媒体的 User-Agent 政策
-（https://meta.wikimedia.org/wiki/User-Agent_policy ），自己联网时请换成含你本人联系方式的字符串。"""
+"""A generic course identifier with no personal information. Under the Wikimedia User-Agent policy
+(https://meta.wikimedia.org/wiki/User-Agent_policy ), replace it with a string that includes your own
+contact details when you go online yourself."""
 
-_WIKI_MIN_INTERVAL = 1.0                 # 连续请求之间至少间隔 1 秒
+_WIKI_MIN_INTERVAL = 1.0                 # at least 1 second between consecutive requests
 _wiki_last_request = [float("-inf")]
 
 
 def _retry_after_seconds(value, attempt):
-    """解析 429 响应的 Retry-After（秒数或 HTTP 日期）；没有就按 1、2、4 秒指数退避。最多等 60 秒。"""
+    """Parse the Retry-After of a 429 response (seconds or an HTTP date); without one, back off
+    exponentially (1, 2, 4 seconds). Wait at most 60 seconds."""
     if value:
         try:
             return min(max(0.0, float(value)), 60.0)
@@ -270,16 +295,20 @@ def _retry_after_seconds(value, attempt):
 
 def live_wiki_summary(title: str, user_agent: str = DEFAULT_USER_AGENT, timeout: float = 10.0,
                       max_retries: int = 3) -> str:
-    """联网版 wiki_lookup：调用维基百科 REST 摘要端点，返回 "标题: 导语"。
+    """Online version of wiki_lookup: calls Wikipedia's REST summary endpoint and returns
+    "Title: lead section".
 
-    **必须**带一个描述性的 User-Agent——不带、或用 Python 默认 UA（``python-requests/...``、
-    ``Python-urllib/...``）都会被维基百科一律返回 403；照抄浏览器的 UA（``Mozilla/5.0 ...``）也是
-    API 礼仪明确不允许的。默认的 DEFAULT_USER_AGENT 只是一个通用的课程标识（不含个人信息）；按维基媒体的
-    User-Agent 政策（https://meta.wikimedia.org/wiki/User-Agent_policy ），请换成含你自己联系方式的字符串。
+    It **must** send a descriptive User-Agent. Without one, or with a default Python UA
+    (``python-requests/...``, ``Python-urllib/...``), Wikipedia always answers 403; copying a
+    browser's UA (``Mozilla/5.0 ...``) is explicitly against the API etiquette. The default
+    DEFAULT_USER_AGENT is only a generic course identifier (no personal information); under the
+    Wikimedia User-Agent policy (https://meta.wikimedia.org/wiki/User-Agent_policy ), replace it with
+    a string that includes your own contact details.
 
-    一次只发一个请求、不要并发：本函数让连续请求之间至少间隔 1 秒；遇到 HTTP 429（请求太多）时，
-    按响应的 Retry-After 等待后重试，最多 max_retries 次，仍失败就把 HTTPError 抛出来。
-    课程 CI 从不调用这个函数；默认用离线的 wiki_search / wiki_lookup。
+    One request at a time, never concurrently: this function keeps at least 1 second between
+    consecutive requests; on HTTP 429 (too many requests) it waits for the response's Retry-After and
+    retries, at most max_retries times, then raises the HTTPError if it still fails.
+    The course CI never calls this function; the default is the offline wiki_search / wiki_lookup.
     """
     if not isinstance(user_agent, str) or not user_agent.strip():
         raise ValueError("pass a descriptive user_agent (Wikipedia rejects requests without one, HTTP 403)")
@@ -310,10 +339,10 @@ def live_wiki_summary(title: str, user_agent: str = DEFAULT_USER_AGENT, timeout:
 
 
 TOOL_FUNCTIONS = {"calculator": calculator, "wiki_search": wiki_search, "wiki_lookup": wiki_lookup}
-"""工具名 → Python 函数。Agent 循环里执行 tool_use 块：``TOOL_FUNCTIONS[block.name](**block.input)``。"""
+"""Tool name -> Python function. To run a tool_use block in the agent loop: ``TOOL_FUNCTIONS[block.name](**block.input)``."""
 
 # ---------------------------------------------------------------------------
-# 工具定义（传给 messages.create 的 tools=[...]）
+# Tool definitions (the tools=[...] passed to messages.create)
 # ---------------------------------------------------------------------------
 
 CALCULATOR_TOOL = {
@@ -366,7 +395,8 @@ WIKI_LOOKUP_TOOL = {
 TOOLS = [CALCULATOR_TOOL, WIKI_SEARCH_TOOL, WIKI_LOOKUP_TOOL]
 
 # ---------------------------------------------------------------------------
-# 提示词（MockLLM 靠这些常量识别 workflow 的每一步；真实 Claude 也直接用它们）
+# Prompts (MockLLM recognizes each workflow step by these constants; the real Claude uses them as is).
+# They are English in both course languages, so the model sees the same prompts either way.
 # ---------------------------------------------------------------------------
 
 AGENT_SYSTEM = (
@@ -397,7 +427,7 @@ WORKFLOW_PROMPTS = {
 }
 
 # ---------------------------------------------------------------------------
-# 判分：答案规范化
+# Grading: answer normalization
 # ---------------------------------------------------------------------------
 
 _NUM = r"(?<![\w.])-?\d+(?:\.\d+)?"
@@ -406,15 +436,15 @@ _ARTICLES = {"a", "an", "the"}
 
 def _clean(text):
     text = str(text).replace("−", "-").replace(" ", " ")
-    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)          # 1,953 → 1953；1,2 不动
+    return re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)          # 1,953 -> 1953; 1,2 stays
 
 
 def extract_final_answer(text):
-    """取最后一个 "Final answer:"（大小写不敏感）之后的文字；没有这个标记就返回整段文字。"""
+    """The text after the last "Final answer:" (case-insensitive); the whole text if there is no such marker."""
     if text is None:
         return ""
     text = str(text)
-    hits = list(re.finditer(r"final\s+answer\s*[:：]", text, flags=re.I))
+    hits = list(re.finditer(r"final\s+answer\s*[:\uff1a]", text, flags=re.I))      # ASCII or full-width colon
     return (text[hits[-1].end():] if hits else text).strip()
 
 
@@ -424,8 +454,9 @@ def _canon_number(tok):
 
 
 def normalize_answer(s):
-    """把一个简短答案规范化成可比较的字符串：小写、去标点、去冠词（a/an/the）、合并空白、
-    去掉数字里的千位分隔逗号，并把 "378.0" 这类数字写成 "378"。
+    """Normalize a short answer into a comparable string: lowercase, drop punctuation and articles
+    (a/an/the), collapse whitespace, remove thousands-separator commas in numbers, and write numbers
+    such as "378.0" as "378".
 
     >>> normalize_answer("The  Eiffel Tower!")
     'eiffel tower'
@@ -460,22 +491,23 @@ def _as_number(gold):
 
 
 def is_correct(pred, gold, tol=None):
-    """规范化之后判断预测答案 pred 是否等于标准答案 gold。
+    """Decide, after normalization, whether the predicted answer pred equals the gold answer gold.
 
-    1. 先取最后一个 "Final answer:" 之后的文字（没有标记就用全文）；
-    2. gold 是数字时：去掉千位分隔逗号后找出所有数字——有标记时，标记后的数必须**只有一个值**
-       （出现两个不同的数，例如 "1953, 1954"、"2010-2017"、"210 + 90 = 300"，就是"两头下注"或没有
-       只写答案，判错），没有标记取全文**最后一个**数；与 gold 之差不超过 tol（默认 1e-6）算对。
-       "15.3%"、"300 km"、"1,953." 都能对上；"twenty-one"、"about 21.3, so 21" 对不上；
-    3. gold 是文字时：两边 normalize_answer 之后完全相等算对；
-    4. gold 也可以是若干可接受答案的列表，任一对上即算对。
+    1. Take the text after the last "Final answer:" (the whole text if there is no marker);
+    2. When gold is a number: remove thousands-separator commas and find all numbers. With a marker,
+       the numbers after it must have **exactly one value** (two different numbers, e.g. "1953, 1954",
+       "2010-2017", "210 + 90 = 300", mean hedging or not giving just the answer: wrong); without a
+       marker, take the **last** number in the text. Correct if it is within tol of gold (default 1e-6).
+       "15.3%", "300 km", "1,953." all match; "twenty-one" and "about 21.3, so 21" don't;
+    3. When gold is text: correct if both sides are equal after normalize_answer;
+    4. gold may also be a list of acceptable answers; matching any one of them counts as correct.
     """
     if isinstance(gold, (list, tuple)):
         return any(is_correct(pred, g, tol) for g in gold)
     if pred is None:
         return False
     text = str(pred)
-    has_marker = re.search(r"final\s+answer\s*[:：]", text, flags=re.I) is not None
+    has_marker = re.search(r"final\s+answer\s*[:\uff1a]", text, flags=re.I) is not None
     answer = extract_final_answer(text)
     g = _as_number(gold)
     if g is not None:
@@ -489,18 +521,18 @@ def is_correct(pred, gold, tol=None):
 
 
 def grade(item, answer):
-    """按评测题 item 的 gold、aliases 与 tol 判分：``grade(item, result["answer"])`` → bool。"""
+    """Grade an answer with the evaluation item's gold, aliases, and tol: ``grade(item, result["answer"])`` -> bool."""
     golds = [item["gold"]] + list(item.get("aliases", []))
     return is_correct(answer, golds, item.get("tol"))
 
 
 # ---------------------------------------------------------------------------
-# 与 Claude SDK 同构的响应对象
+# Response objects with the same shape as the Claude SDK's
 # ---------------------------------------------------------------------------
 
 
 class _Obj:
-    """有属性、能转 dict 的小对象（字段名与 anthropic.types 中的同名类型一致）。"""
+    """A small object with attributes that converts to a dict (field names match the types of the same name in anthropic.types)."""
     _fields = ()
 
     def __init__(self, **kw):
@@ -522,7 +554,7 @@ class _Obj:
 
     model_dump = to_dict
 
-    def __getitem__(self, key):              # 允许 block["type"] 这种字典式访问
+    def __getitem__(self, key):              # allow dict-style access such as block["type"]
         if key in self._fields:
             return getattr(self, key)
         raise KeyError(key)
@@ -559,8 +591,8 @@ class StopDetails(_Obj):
 
 
 class MockMessage(_Obj):
-    """与 anthropic.types.Message 同名同义的字段：id、type、role、model、content、stop_reason、
-    stop_sequence、stop_details、usage。"""
+    """The fields of anthropic.types.Message, with the same names and meanings: id, type, role, model,
+    content, stop_reason, stop_sequence, stop_details, usage."""
     _fields = ("id", "type", "role", "model", "content", "stop_reason", "stop_sequence",
                "stop_details", "usage")
 
@@ -569,17 +601,17 @@ _BadRequestBase = _anthropic.BadRequestError if _anthropic is not None else Exce
 
 
 class MockBadRequestError(_BadRequestBase):
-    """MockLLM 模拟真实 API 的 HTTP 400：请求违反了真实 API 也会拒绝的规则。
+    """MockLLM's simulation of the real API's HTTP 400: the request breaks a rule the real API also enforces.
 
-    装了 anthropic 时它是 ``anthropic.BadRequestError`` 的子类（带 ``status_code``、``message``、
-    ``body``，``body`` 的结构与 API 的错误响应相同），所以 ``except anthropic.BadRequestError``
-    对真实后端和 MockLLM 都适用。"""
+    When anthropic is installed it is a subclass of ``anthropic.BadRequestError`` (with
+    ``status_code``, ``message``, and ``body``; ``body`` has the structure of the API's error
+    response), so ``except anthropic.BadRequestError`` works for both the real backend and MockLLM."""
     status_code = 400
 
     def __init__(self, message):
         body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
         if _anthropic is not None:
-            request = _httpx.Request("POST", "https://api.anthropic.com/v1/messages")   # 只是个占位，从不发出
+            request = _httpx.Request("POST", "https://api.anthropic.com/v1/messages")   # a placeholder, never sent
             super().__init__(message, response=_httpx.Response(400, request=request, json=body), body=body)
         else:                                       # pragma: no cover
             super().__init__(message)
@@ -587,11 +619,11 @@ class MockBadRequestError(_BadRequestBase):
 
 
 class MockLLMWarning(UserWarning):
-    """MockLLM 的提醒：这种写法真实 API 也接受（不报错），但不推荐，并说明真实的后果。"""
+    """A MockLLM reminder: the real API also accepts this (no error), but it isn't recommended; the message explains the real consequence."""
 
 
 class MockLoopGuardError(RuntimeError):
-    """同一段对话里调用 MockLLM 超过上限：你的 Agent 循环多半缺少最大步数保护。"""
+    """MockLLM was called too many times in one conversation: your agent loop probably has no maximum-step guard."""
 
 
 def _btype(block):
@@ -633,7 +665,7 @@ def _jsonable(x):
 
 
 def estimate_tokens(obj):
-    """粗估 token 数：JSON 序列化后的字符数 / 4（英文文本的常见经验值）。MockLLM 用它模拟 usage。"""
+    """Rough token count: characters after JSON serialization / 4 (a common rule of thumb for English text). MockLLM uses it to simulate usage."""
     if obj is None:
         return 0
     s = obj if isinstance(obj, str) else json.dumps(_jsonable(obj), ensure_ascii=False, default=str)
@@ -641,7 +673,7 @@ def estimate_tokens(obj):
 
 
 def _canon(x):
-    """规范化成可比较的 JSON 结构：去掉值为 None 的字段与 cache_control 标记（它们不影响对话内容）。"""
+    """Normalize into a comparable JSON structure: drop fields whose value is None and cache_control markers (they don't change the conversation)."""
     x = _jsonable(x)
     if isinstance(x, dict):
         return {k: _canon(v) for k, v in x.items() if v is not None and k != "cache_control"}
@@ -651,10 +683,12 @@ def _canon(x):
 
 
 def print_transcript(messages, width=110):
-    """把一段 Agent 对话（messages 列表）打印成易读的轨迹：谁说了什么、调了什么工具、工具返回了什么。
+    """Print an agent conversation (a messages list) as a readable trace: who said what, which tools were
+    called, and what they returned.
 
-    thinking 块打印它的文字（请求设了 ``display: "summarized"`` 时是推理摘要，也是 ReAct 的 Thought
-    的一部分）；文字为空时（默认的 ``display: "omitted"``）注明是空块。"""
+    A thinking block prints its text (with ``display: "summarized"`` in the request this is a
+    reasoning summary, and part of ReAct's Thought); when the text is empty (the default
+    ``display: "omitted"``) it says the block is empty."""
     for m in messages:
         role = m["role"] if isinstance(m, dict) else getattr(m, "role", "?")
         content = m["content"] if isinstance(m, dict) else getattr(m, "content", "")
@@ -664,8 +698,10 @@ def print_transcript(messages, width=110):
                 line = f"[{role}] {_bget(b, 'text', '')}"
             elif t == "thinking":
                 thought = str(_bget(b, "thinking", "") or "")
-                line = (f"[{role}] (thinking 摘要) {thought}" if thought else
-                        f"[{role}] (thinking 块：文字为空——默认 display=\"omitted\")")
+                line = (tr(f"[{role}] (thinking 摘要) {thought}", f"[{role}] (thinking summary) {thought}")
+                        if thought else
+                        tr(f"[{role}] (thinking 块：文字为空——默认 display=\"omitted\")",
+                           f"[{role}] (thinking block: empty text, the default display=\"omitted\")"))
             elif t == "tool_use":
                 line = (f"[{role}] → tool_use {_bget(b, 'name')}"
                         f"({json.dumps(_bget(b, 'input'), ensure_ascii=False)})")
@@ -686,34 +722,52 @@ def print_transcript(messages, width=110):
 
 FAULT_TYPES = ("early_stop", "wrong_tool", "bad_args", "hallucination", "format_mismatch",
                "loop", "refusal", "truncated")
-"""MockLLM 能注入的故障。前五种对应失败分析的五个类别；loop（一直重复同一个工具调用）、refusal（拒答）与
-truncated（回复被 max_tokens 截断）用来测试循环怎样处理"非正常结束"。"""
+"""The faults MockLLM can inject. The first five match the five categories of failure analysis; loop
+(repeating the same tool call forever), refusal, and truncated (the reply is cut off by max_tokens)
+test how a loop handles runs that don't end normally."""
 
-FAULT_CATEGORY = {
-    "wrong_tool": "工具选择错误",
-    "bad_args": "参数错误",
-    "early_stop": "提前结束",
-    "hallucination": "幻觉/编造",
-    "format_mismatch": "格式不匹配",
-}
-"""故障 → 失败分析的五个类别（中文名）。"""
 
-STOP_CATEGORY = {
-    "refusal": "拒答",
-    "truncated": "截断",
-    "loop": "超步数",
-}
-"""三种"非正常结束"的故障 → 失败初筛里单独计数的类别：拒答（stop_reason == "refusal"）、截断
-（stop_reason == "max_tokens"）、超步数（用完 max_steps 仍没有结束，例如一直重复同一个调用——ReAct 原文
-把"无法从重复步骤中恢复"归入推理错误）。它们不进入上面的五类。"""
+def _fault_category():
+    """Fault -> the five failure-analysis categories, named in the current course language."""
+    return {
+        "wrong_tool": tr("工具选择错误", "wrong tool"),
+        "bad_args": tr("参数错误", "bad arguments"),
+        "early_stop": tr("提前结束", "early stop"),
+        "hallucination": tr("幻觉/编造", "hallucination"),
+        "format_mismatch": tr("格式不匹配", "format mismatch"),
+    }
+
+
+def _stop_category():
+    """The three faults that end a run abnormally -> categories counted separately in failure triage:
+    refusal (stop_reason == "refusal"), truncated (stop_reason == "max_tokens"), and max steps
+    (max_steps used up without finishing, e.g. by repeating the same call; the ReAct paper counts
+    "unable to recover from repetitive steps" as a reasoning error). They are not part of the five
+    categories above."""
+    return {
+        "refusal": tr("拒答", "refusal"),
+        "truncated": tr("截断", "truncated"),
+        "loop": tr("超步数", "max steps"),
+    }
+
+
+def __getattr__(name):
+    """FAULT_CATEGORY and STOP_CATEGORY are read when used, so they follow set_language() (PEP 562)."""
+    if name == "FAULT_CATEGORY":
+        return _fault_category()
+    if name == "STOP_CATEGORY":
+        return _stop_category()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 DEMO_FAULTS = {
     "agent": {"a08": "wrong_tool", "a04": "bad_args", "f02": "early_stop",
               "f01": "hallucination", "a05": "format_mismatch"},
     "workflow": {"f06": "wrong_tool", "a06": "bad_args", "f03": "format_mismatch"},
 }
-"""make_backend() 在没有密钥时默认使用的"会犯错的模拟模型"（讲义演示用）：按真实模型常见的失败方式预先
-注入的 8 处故障。作业用另一份故障分布（make_backend(mock_faults="homework")），课件里不展示。"""
+"""The "simulated model that makes mistakes" make_backend() uses by default when there is no key (for the
+lecture demo): 8 faults injected in advance, modeled on the ways real models commonly fail. The homework
+uses a different fault distribution (make_backend(mock_faults="homework")) that the lecture doesn't show."""
 
 _HOMEWORK_FAULTS = {
     "agent": {"a01": "wrong_tool", "f03": "bad_args", "a06": "early_stop",
@@ -721,23 +775,27 @@ _HOMEWORK_FAULTS = {
     "workflow": {"f05": "wrong_tool", "a10": "bad_args", "f08": "hallucination",
                  "f02": "format_mismatch", "a07": "refusal"},
 }
-# 作业 D 的失败分析用这一份（与讲义演示的 DEMO_FAULTS 不同）；标准标注只在开发仓库里。
+# Homework part D's failure analysis uses this one (different from the lecture's DEMO_FAULTS); the reference labels live only in the dev repo.
 
 _FAULT_PRESETS = {"demo": DEMO_FAULTS, "homework": _HOMEWORK_FAULTS}
 
-_TOOL_OVERHEAD = 286          # 带 tools 的请求，API 会额外注入约 286 个 token 的工具系统提示（auto）
+_TOOL_OVERHEAD = 286          # with tools, the API injects a tool system prompt of about 286 extra tokens (auto)
 _MAX_CALLS_PER_CONVERSATION = 50
 
-_UNKNOWN_REPLY = ("（MockLLM）我只认识课程评测集 agents.load_eval() 里的 20 道题，这个问题不在其中，"
-                  "所以没有剧本可演。想问任意问题，请配置 ANTHROPIC_API_KEY 使用真实的 Claude。\n"
-                  "(MockLLM only knows the 20 course evaluation questions.)")
+def _unknown_reply():
+    return tr("（MockLLM）我只认识课程评测集 agents.load_eval() 里的 20 道题，这个问题不在其中，"
+              "所以没有剧本可演。想问任意问题，请配置 ANTHROPIC_API_KEY 使用真实的 Claude。\n"
+              "(MockLLM only knows the 20 course evaluation questions.)",
+              "(MockLLM) I only know the 20 questions in the course evaluation set agents.load_eval(), and this "
+              "question isn't one of them, so I have no script to act out. To ask any question you like, set "
+              "ANTHROPIC_API_KEY and use the real Claude.")
 
-_REFUSAL_PARTIAL = "Sure, let me start by"     # 模拟"输出到一半被拒答"：content 里只剩半句话
+_REFUSAL_PARTIAL = "Sure, let me start by"     # simulates "refused halfway through": content holds half a sentence
 
 _SAMPLING = ("temperature", "top_p", "top_k")
 _THINKING_TYPES = ("thinking", "redacted_thinking")
 
-# anthropic SDK 2.3.0 的 Messages.create() 接受的全部关键字参数（装了别的版本时再并上它的签名）
+# Every keyword argument Messages.create() accepts in anthropic SDK 2.3.0 (with another version installed, its signature is added)
 _SDK_CREATE_KWARGS = {"model", "max_tokens", "messages", "cache_control", "container", "diagnostics",
                       "inference_geo", "metadata", "output_config", "service_tier", "speed", "stop_sequences",
                       "stream", "system", "thinking", "tool_choice", "tools", "user_profile_id", "workspace_id",
@@ -751,25 +809,37 @@ def _sdk_create_kwargs():
             import inspect                                      # noqa: PLC0415
             from anthropic.resources.messages import Messages   # noqa: PLC0415
             names |= {p for p in inspect.signature(Messages.create).parameters if p != "self"}
-        except Exception:                                       # noqa: BLE001 —— SDK 内部结构变了也不影响 mock
+        except Exception:                                       # noqa: BLE001 -- the mock still works if the SDK internals change
             pass
     return names
 
 
 _ALLOWED_KWARGS = _sdk_create_kwargs()
 
-_BOUND_MSG = (
-    "400 invalid_request_error（模拟）: messages.{i}.content.{j}: Invalid `signature` in `thinking` block. "
+_BOUND_API_MSG = (
+    "messages.{i}.content.{j}: Invalid `signature` in `thinking` block. "
     "The block is bound to a different conversation. Remove the block, or set "
     "`thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the "
-    "`thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. "
-    "——（MockLLM 模拟 2026-08-31 及以后创建的账号的默认行为）这个 thinking 块之前的内容（system、tools "
-    "或更早的某条消息）和它产生时不一样了：在 Opus 5.5 上，历史必须只追加。要清理旧的工具结果或压缩上下文，"
-    "请用服务器端的 context editing（clear_tool_uses_20250919）或 compaction，不要在客户端改写已发出的消息。")
+    "`thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. ")
+
+
+def _bound_msg(i, j):
+    api = _BOUND_API_MSG.format(i=i, j=j)
+    return tr(
+        f"400 invalid_request_error（模拟）: {api}"
+        "——（MockLLM 模拟 2026-08-31 及以后创建的账号的默认行为）这个 thinking 块之前的内容（system、tools "
+        "或更早的某条消息）和它产生时不一样了：在 Opus 5.5 上，历史必须只追加。要清理旧的工具结果或压缩上下文，"
+        "请用服务器端的 context editing（clear_tool_uses_20250919）或 compaction，不要在客户端改写已发出的消息。",
+        f"400 invalid_request_error (simulated): {api}"
+        "-- (MockLLM simulates the default for accounts created on or after 2026-08-31.) What comes before "
+        "this thinking block (system, tools, or an earlier message) differs from when the block was produced: "
+        "on Opus 5.5, history must be append-only. To clear old tool results or compress the context, use "
+        "server-side context editing (clear_tool_uses_20250919) or compaction; don't rewrite messages that "
+        "were already sent on the client.")
 
 
 def _contains(evidence_text, needle):
-    """证据检查：数字按数值比较（容差 1e-6），文字按大小写不敏感的子串比较。"""
+    """Evidence check: numbers compare by value (tolerance 1e-6), text as a case-insensitive substring."""
     g = _as_number(needle)
     if g is not None:
         return any(abs(x - g) <= 1e-6 * max(1.0, abs(g)) for x in _numbers(evidence_text))
@@ -784,13 +854,13 @@ def _requirements(item):
 
 
 def _display_on(kwargs):
-    """请求是否要求返回 thinking 的文字（display 为 "summarized"；"updates" 是 beta，这里同样处理）。"""
+    """Whether the request asks for the thinking text (display "summarized"; "updates" is a beta, treated the same here)."""
     think = kwargs.get("thinking")
     return isinstance(think, dict) and think.get("display") in ("summarized", "updates")
 
 
 def _thought_for(calls):
-    """演示用的一句推理摘要：display="summarized" 时放进 thinking 块（对应真实 API 的摘要）。"""
+    """A one-sentence demo reasoning summary, put in the thinking block when display="summarized" (like the real API's summary)."""
     if not calls:
         return "I have what I need, so I will write the final answer now."
     parts = []
@@ -802,7 +872,7 @@ def _thought_for(calls):
 
 
 def _one_call_per_step(traj):
-    """disable_parallel_tool_use=True：一轮至多一个工具调用，把并行的几个调用拆成依次进行的几步。"""
+    """disable_parallel_tool_use=True: at most one tool call per turn, so parallel calls become consecutive steps."""
     out = []
     for step in traj:
         calls = step.get("tool_calls", [])
@@ -815,41 +885,43 @@ def _one_call_per_step(traj):
 
 
 class MockLLM:
-    """确定性的脚本化"模型"，接口与 ``anthropic.Anthropic().messages`` 相同：``create(**kwargs)``。
+    """A deterministic scripted "model" with the same interface as ``anthropic.Anthropic().messages``: ``create(**kwargs)``.
 
-    参数 faults：
-      - None（默认）：每道题都按标准轨迹作答（全部正确）；
-      - "demo"：使用 DEMO_FAULTS（讲义演示用的"偶尔犯错的模型"）；
-      - "homework"：作业用的另一份故障分布（课件里不展示）；
-      - 一个故障名（如 "early_stop"）：所有题都注入这一种故障；
-      - {qid: 故障名}：只在这些题上注入（Agent 与 workflow 两种模式都受影响）；
-      - {"agent": {...}, "workflow": {...}}：两种模式分别指定。
+    The faults argument:
+      - None (default): every question follows its reference trajectory (all correct);
+      - "demo": use DEMO_FAULTS (the lecture demo's "model that sometimes makes mistakes");
+      - "homework": the homework's different fault distribution (not shown in the lecture);
+      - a fault name (e.g. "early_stop"): inject that one fault into every question;
+      - {qid: fault name}: inject only into these questions (both agent and workflow mode);
+      - {"agent": {...}, "workflow": {...}}: specify the two modes separately.
 
-    只读属性 ``faults`` 是预设名（None、"demo"、"homework" 或那个故障名）；用 dict 指定时只显示
-    "custom"——具体注入了什么不公开，失败类别要靠读轨迹判断。
+    The read-only attribute ``faults`` is the preset name (None, "demo", "homework", or that fault name);
+    with a dict it only shows "custom" -- what was injected stays hidden, and the failure category has to
+    be worked out by reading the trace.
 
-    模式由请求自动判断：system 里含 WORKFLOW_PROMPTS 的某一条 → workflow 的那一步；
-    带 tools → Agent 模式；都没有 → 单次调用（直接作答）。请求参数与 SDK 2.x 的 messages.create() 相同；
-    ``tool_choice={"type": "none"}`` 时不调用工具，``disable_parallel_tool_use=True`` 时一轮至多一个调用，
-    ``max_tokens=0``（缓存预热）返回空 content 与 stop_reason "max_tokens"。
-    属性 ``n_calls``、``total_input_tokens``、``total_output_tokens``、``log`` 记录调用情况。
+    The mode comes from the request: a system prompt containing one of WORKFLOW_PROMPTS -> that workflow
+    step; tools -> agent mode; neither -> a single call (answer directly). Request parameters are the same
+    as SDK 2.x's messages.create(); with ``tool_choice={"type": "none"}`` no tools are called, with
+    ``disable_parallel_tool_use=True`` at most one call per turn, and ``max_tokens=0`` (cache pre-warming)
+    returns empty content with stop_reason "max_tokens".
+    The attributes ``n_calls``, ``total_input_tokens``, ``total_output_tokens``, and ``log`` record the calls.
     """
 
     def __init__(self, faults=None):
         self._preset = faults if (faults is None or isinstance(faults, str)) else "custom"
         self._faults = self._parse_faults(faults)
         self._items = {it["id"]: it for it in _eval_raw()["items"]}
-        self._bindings = {}      # thinking 块的 signature → (产生它时的对话前缀, 它前面的 thinking 块, 文字)
+        self._bindings = {}      # thinking block signature -> (conversation prefix it was made for, the thinking block before it, text)
         self._warned = set()
         self._cur = {"keys": [None], "last_sig": None}
         self.reset_stats()
 
     @property
     def faults(self):
-        """预设名：None、"demo"、"homework"、一个故障名，或 "custom"（用 dict 指定时不公开细节）。"""
+        """Preset name: None, "demo", "homework", a fault name, or "custom" (details hidden when set with a dict)."""
         return self._preset
 
-    # ----- 配置 -----
+    # ----- configuration -----
     @staticmethod
     def _parse_faults(faults):
         if faults is None:
@@ -858,10 +930,13 @@ class MockLLM:
             faults = _FAULT_PRESETS[faults]
         if isinstance(faults, str):
             if faults not in FAULT_TYPES:
-                raise ValueError(f"未知的故障 {faults!r}；可选 {FAULT_TYPES} 或预设 {tuple(_FAULT_PRESETS)}")
+                raise ValueError(tr(f"未知的故障 {faults!r}；可选 {FAULT_TYPES} 或预设 {tuple(_FAULT_PRESETS)}",
+                                    f"unknown fault {faults!r}; choose from {FAULT_TYPES} or the presets "
+                                    f"{tuple(_FAULT_PRESETS)}"))
             return {"agent": {}, "workflow": {}, "all": faults}
         if not isinstance(faults, dict):
-            raise ValueError("faults 应是 None、'demo'、'homework'、一个故障名，或 dict")
+            raise ValueError(tr("faults 应是 None、'demo'、'homework'、一个故障名，或 dict",
+                                "faults should be None, 'demo', 'homework', a fault name, or a dict"))
         if faults and set(faults) <= {"agent", "workflow"}:
             per = {"agent": dict(faults.get("agent", {})), "workflow": dict(faults.get("workflow", {})),
                    "all": None}
@@ -870,7 +945,8 @@ class MockLLM:
         for mode in ("agent", "workflow"):
             for qid, f in per[mode].items():
                 if f not in FAULT_TYPES:
-                    raise ValueError(f"{qid}: 未知的故障 {f!r}；可选 {FAULT_TYPES}")
+                    raise ValueError(tr(f"{qid}: 未知的故障 {f!r}；可选 {FAULT_TYPES}",
+                                        f"{qid}: unknown fault {f!r}; choose from {FAULT_TYPES}"))
         return per
 
     def _fault(self, qid, mode):
@@ -886,12 +962,12 @@ class MockLLM:
         self._ids = 0
 
     def _warn(self, kind, message):
-        """同一个 MockLLM 对同一类写法只提醒一次。"""
+        """One MockLLM warns about each kind of pattern only once."""
         if kind not in self._warned:
             self._warned.add(kind)
-            warnings.warn(message, MockLLMWarning, stacklevel=4)      # 指向调用 create() 的那一行
+            warnings.warn(message, MockLLMWarning, stacklevel=4)      # points at the line that called create()
 
-    # ----- 请求校验：SDK 本地的 TypeError、API 的 400，以及真实 API 接受但不推荐的写法 -----
+    # ----- request validation: the SDK's local TypeError, the API's 400, and patterns the real API accepts but doesn't recommend -----
     def _validate(self, kwargs):
         unknown = set(kwargs) - _ALLOWED_KWARGS
         if unknown:
@@ -902,64 +978,92 @@ class MockLLM:
                             f"arguments to be given (missing: {', '.join(missing)})")
         extra = kwargs.get("extra_body") if isinstance(kwargs.get("extra_body"), dict) else {}
         for p in _SAMPLING:
-            if p in kwargs or p in extra:          # 只可能经 extra_body（或旧版 SDK）发出去
-                raise MockBadRequestError(
+            if p in kwargs or p in extra:          # can only be sent through extra_body (or an old SDK)
+                raise MockBadRequestError(tr(
                     f"400 invalid_request_error（模拟）: `{p}` is not supported on API version 2026-10-21. "
                     f"——新版 API 不再接受采样参数，请删掉 {p}（SDK 2.x 的 create() 也没有这个参数，直接传会在"
-                    "本地抛 TypeError）；评测的随机性要靠每题重复多次来处理。")
+                    "本地抛 TypeError）；评测的随机性要靠每题重复多次来处理。",
+                    f"400 invalid_request_error (simulated): `{p}` is not supported on API version 2026-10-21. "
+                    f"-- The current API no longer accepts sampling parameters; remove {p} (SDK 2.x's create() "
+                    "doesn't have this parameter either; passing it directly raises TypeError locally). Handle "
+                    "randomness in evaluation by repeating each question several times."))
         if kwargs.get("stream"):
-            raise NotImplementedError("MockLLM 不支持流式输出（stream=True）；课程的循环用非流式请求即可。")
+            raise NotImplementedError(tr("MockLLM 不支持流式输出（stream=True）；课程的循环用非流式请求即可。",
+                                         "MockLLM doesn't support streaming (stream=True); the course's loops "
+                                         "only need non-streaming requests."))
         max_tokens = kwargs["max_tokens"]
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
-            raise MockBadRequestError("400 invalid_request_error（模拟）: max_tokens 必须是非负整数。")
+            raise MockBadRequestError(tr("400 invalid_request_error（模拟）: max_tokens 必须是非负整数。",
+                                         "400 invalid_request_error (simulated): max_tokens must be a "
+                                         "non-negative integer."))
         output_config = kwargs.get("output_config")
         if max_tokens == 0 and isinstance(output_config, dict) and output_config.get("format"):
-            raise MockBadRequestError("400 invalid_request_error（模拟）: max_tokens=0（缓存预热）"
-                                      "不能与 output_config.format 一起用。")
+            raise MockBadRequestError(tr("400 invalid_request_error（模拟）: max_tokens=0（缓存预热）"
+                                         "不能与 output_config.format 一起用。",
+                                         "400 invalid_request_error (simulated): max_tokens=0 (cache "
+                                         "pre-warming) can't be combined with output_config.format."))
         think = kwargs.get("thinking")
         if think is not None:
             ttype = think.get("type") if isinstance(think, dict) else None
             if ttype in ("disabled", "enabled"):
-                raise MockBadRequestError(
+                raise MockBadRequestError(tr(
                     f'400 invalid_request_error（模拟）: "thinking.type.{ttype}" is not supported for this model. '
                     'Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior. '
                     "——claude-opus-5-5 不能关闭思考，也不接受 budget_tokens；想省钱请用 "
-                    "output_config={'effort': 'low'}。")
+                    "output_config={'effort': 'low'}。",
+                    f'400 invalid_request_error (simulated): "thinking.type.{ttype}" is not supported for this '
+                    'model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior. '
+                    "-- claude-opus-5-5 can't turn thinking off and doesn't accept budget_tokens; to save money, "
+                    "use output_config={'effort': 'low'}."))
             if ttype != "adaptive":
-                raise MockBadRequestError("400 invalid_request_error（模拟）: thinking 应是 "
-                                          "{'type': 'adaptive'}（可加 'display': 'summarized'）。")
+                raise MockBadRequestError(tr("400 invalid_request_error（模拟）: thinking 应是 "
+                                             "{'type': 'adaptive'}（可加 'display': 'summarized'）。",
+                                             "400 invalid_request_error (simulated): thinking should be "
+                                             "{'type': 'adaptive'} (optionally with 'display': 'summarized')."))
         tc = kwargs.get("tool_choice")
         if tc is not None:
             ttype = tc.get("type") if isinstance(tc, dict) else None
             if ttype in ("any", "tool"):
-                raise MockBadRequestError(
+                raise MockBadRequestError(tr(
                     '400 invalid_request_error（模拟）: tool_choice: type "tool" and "any" are not supported '
-                    "for this model. ——请用默认的 auto，并在提示词里说明该用哪个工具。")
+                    "for this model. ——请用默认的 auto，并在提示词里说明该用哪个工具。",
+                    '400 invalid_request_error (simulated): tool_choice: type "tool" and "any" are not supported '
+                    "for this model. -- Use the default auto, and say in the prompt which tool to use."))
             if ttype not in ("auto", "none"):
-                raise MockBadRequestError("400 invalid_request_error（模拟）: tool_choice 应是 "
-                                          "{'type': 'auto'} 或 {'type': 'none'}。")
+                raise MockBadRequestError(tr("400 invalid_request_error（模拟）: tool_choice 应是 "
+                                             "{'type': 'auto'} 或 {'type': 'none'}。",
+                                             "400 invalid_request_error (simulated): tool_choice should be "
+                                             "{'type': 'auto'} or {'type': 'none'}."))
         msgs = kwargs["messages"]
         if not isinstance(msgs, list) or not msgs:
-            raise MockBadRequestError("400 invalid_request_error（模拟）: messages 必须是非空列表。")
+            raise MockBadRequestError(tr("400 invalid_request_error（模拟）: messages 必须是非空列表。",
+                                         "400 invalid_request_error (simulated): messages must be a "
+                                         "non-empty list."))
         turns, merged = [], set()
         for i, m in enumerate(msgs):
             if not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "system") or "content" not in m:
-                raise MockBadRequestError(
+                raise MockBadRequestError(tr(
                     f"400 invalid_request_error（模拟）: messages[{i}] 应是 "
-                    "{'role': 'user' 或 'assistant', 'content': ...} 形式的 dict。")
+                    "{'role': 'user' 或 'assistant', 'content': ...} 形式的 dict。",
+                    f"400 invalid_request_error (simulated): messages[{i}] should be a dict of the form "
+                    "{'role': 'user' or 'assistant', 'content': ...}."))
             role, blocks = m["role"], _blocks(m["content"])
-            if role == "system":                     # 对话中途的 system 消息（Opus 5.5 支持）：剧本里忽略
+            if role == "system":                     # a system message mid-conversation (Opus 5.5 supports it): ignored by the script
                 if i == 0:
-                    raise MockBadRequestError("400 invalid_request_error（模拟）: messages[0] 不能是 system "
-                                              "消息；系统提示请用 system= 参数。")
+                    raise MockBadRequestError(tr("400 invalid_request_error（模拟）: messages[0] 不能是 system "
+                                                 "消息；系统提示请用 system= 参数。",
+                                                 "400 invalid_request_error (simulated): messages[0] can't be a "
+                                                 "system message; pass the system prompt with system=."))
                 continue
-            if turns and turns[-1][0] == role:       # 与真实 API 一样：相邻的同角色消息合并成一轮
+            if turns and turns[-1][0] == role:       # like the real API: adjacent same-role messages merge into one turn
                 turns[-1][1].extend(blocks)
                 merged.add("tool_result" if any(_btype(b) == "tool_result" for b in blocks) else role)
             else:
                 turns.append((role, list(blocks)))
         if turns[0][0] != "user":
-            raise MockBadRequestError("400 invalid_request_error（模拟）: 第一条消息必须是 user。")
+            raise MockBadRequestError(tr("400 invalid_request_error（模拟）: 第一条消息必须是 user。",
+                                         "400 invalid_request_error (simulated): the first message must be "
+                                         "from the user."))
         pending, dropped_thinking = None, False
         for role, blocks in turns:
             result_ids = [_bget(b, "tool_use_id") for b in blocks if _btype(b) == "tool_result"]
@@ -967,24 +1071,34 @@ class MockLLM:
                 if pending:
                     missing = [t for t in pending if t not in result_ids]
                     if missing:
-                        raise MockBadRequestError(
+                        raise MockBadRequestError(tr(
                             "400 invalid_request_error（模拟）: tool_use ids were found without tool_result "
                             f"blocks immediately after: {', '.join(missing)}. ——上一条 assistant 消息里的"
                             "每个 tool_use 都要在紧随其后的 user 消息里有对应的 tool_result"
-                            "（tool_use_id 与 block.id 相同）。")
+                            "（tool_use_id 与 block.id 相同）。",
+                            "400 invalid_request_error (simulated): tool_use ids were found without tool_result "
+                            f"blocks immediately after: {', '.join(missing)}. -- Every tool_use in the previous "
+                            "assistant message needs a matching tool_result in the user message right after it "
+                            "(with tool_use_id equal to block.id)."))
                     extra_ids = [t for t in result_ids if t not in pending]
                     if extra_ids:
-                        raise MockBadRequestError(
+                        raise MockBadRequestError(tr(
                             "400 invalid_request_error（模拟）: unexpected `tool_use_id` found in "
-                            f"`tool_result` blocks: {', '.join(map(str, extra_ids))}.")
+                            f"`tool_result` blocks: {', '.join(map(str, extra_ids))}.",
+                            "400 invalid_request_error (simulated): unexpected `tool_use_id` found in "
+                            f"`tool_result` blocks: {', '.join(map(str, extra_ids))}."))
                     if _btype(blocks[0]) != "tool_result":
-                        raise MockBadRequestError(
+                        raise MockBadRequestError(tr(
                             "400 invalid_request_error（模拟）: tool_result 块必须排在这条 user 消息的最前面"
-                            "（文字只能放在所有 tool_result 之后）。")
+                            "（文字只能放在所有 tool_result 之后）。",
+                            "400 invalid_request_error (simulated): tool_result blocks must come first in "
+                            "this user message (text can only go after all the tool_results)."))
                 elif result_ids:
-                    raise MockBadRequestError(
+                    raise MockBadRequestError(tr(
                         "400 invalid_request_error（模拟）: 出现了 tool_result，但上一条 assistant 消息里"
-                        "没有对应的 tool_use。")
+                        "没有对应的 tool_use。",
+                        "400 invalid_request_error (simulated): there is a tool_result, but the previous "
+                        "assistant message has no matching tool_use."))
                 pending = None
             else:
                 uses = [_bget(b, "id") for b in blocks if _btype(b) == "tool_use"]
@@ -992,31 +1106,42 @@ class MockLLM:
                     dropped_thinking = True
                 pending = uses or None
         if turns[-1][0] != "user":
-            raise MockBadRequestError(
+            raise MockBadRequestError(tr(
                 "400 invalid_request_error（模拟）: This model does not support assistant message prefill. "
-                "The conversation must end with a user message.")
+                "The conversation must end with a user message.",
+                "400 invalid_request_error (simulated): This model does not support assistant message prefill. "
+                "The conversation must end with a user message."))
         keys = self._prefix_keys(kwargs)
         last_sig = self._check_bindings(msgs, keys)
-        # 到这里请求已被接受；对真实 API 也接受、但不推荐的写法各提醒一次
+        # The request is accepted at this point; warn once about each pattern the real API accepts but doesn't recommend
         if "tool_result" in merged:
-            self._warn("split_results",
+            self._warn("split_results", tr(
                        "（MockLLM 提醒）同一轮的 tool_result 被拆成了几条相邻的 user 消息。真实 API 会把相邻的同角色"
                        "消息合并成一轮，不会报错；但拆开发送会让模型以后更少并行调用工具（官方 Parallel tool use 文档）。"
-                       "请把同一轮的全部 tool_result 放进同一条 user 消息。")
+                       "请把同一轮的全部 tool_result 放进同一条 user 消息。",
+                       "(MockLLM reminder) One turn's tool_results were split across several adjacent user messages. "
+                       "The real API merges adjacent same-role messages into one turn without an error, but sending "
+                       "them split makes the model call tools in parallel less often later (official Parallel tool "
+                       "use docs). Put all of a turn's tool_results in one user message."))
         elif merged:
-            self._warn("same_role",
+            self._warn("same_role", tr(
                        "（MockLLM 提醒）出现了相邻的同角色消息。真实 API 会把它们合并成一轮，不会报错；"
-                       "一般不需要这样写。")
+                       "一般不需要这样写。",
+                       "(MockLLM reminder) There are adjacent messages with the same role. The real API merges "
+                       "them into one turn without an error; usually there's no need to write it this way."))
         if dropped_thinking:
-            self._warn("dropped_thinking",
+            self._warn("dropped_thinking", tr(
                        "（MockLLM 提醒）有一条带 tool_use 的 assistant 消息里没有 thinking 块。真实 API 接受（不报错），"
-                       "但模型会丢掉那一轮的推理。请把 response.content 原样追加为 assistant 消息。")
+                       "但模型会丢掉那一轮的推理。请把 response.content 原样追加为 assistant 消息。",
+                       "(MockLLM reminder) An assistant message with a tool_use has no thinking block. The real API "
+                       "accepts this (no error), but the model loses that turn's reasoning. Append response.content "
+                       "unchanged as the assistant message."))
         return turns, keys, last_sig
 
-    # ----- thinking 块与对话绑定（Opus 5.5 的 preserved thinking：历史必须只追加） -----
+    # ----- thinking blocks are bound to their conversation (Opus 5.5's preserved thinking: history is append-only) -----
     @staticmethod
     def _prefix_keys(kwargs):
-        """keys[i] = system、tools（按名字排序）与 messages[:i] 的摘要；thinking 块本身不计入前缀。"""
+        """keys[i] = digest of system, tools (sorted by name), and messages[:i]; thinking blocks themselves aren't part of the prefix."""
         system = kwargs.get("system")
         tools = sorted((_canon(t) for t in kwargs.get("tools") or []), key=lambda t: str(t.get("name")))
         head = {"system": _canon(_blocks(system) if system else []), "tools": tools}
@@ -1030,8 +1155,9 @@ class MockLLM:
         return keys
 
     def _check_bindings(self, messages, keys):
-        """回传的每个（由本 MockLLM 产生的）thinking 块：它之前的对话必须与产生它时完全相同；thinking 块
-        只能从最前面开始删，不能从中间删（每个块记着它前面的那一个）。返回请求里最后一个 thinking 块。"""
+        """For every thinking block sent back (that this MockLLM produced), the conversation before it must be
+        exactly what it was when the block was produced; thinking blocks may only be removed from the front,
+        not from the middle (each block remembers the one before it). Returns the request's last thinking block."""
         prev = None
         for i, m in enumerate(messages):
             if m.get("role") != "assistant":
@@ -1044,15 +1170,18 @@ class MockLLM:
                 if rec is not None:
                     key, rec_prev, text = rec
                     if (_bget(b, "thinking", "") or "") != text:
-                        raise MockBadRequestError(
+                        raise MockBadRequestError(tr(
                             f"400 invalid_request_error（模拟）: messages.{i}.content.{j}: Invalid `signature` in "
-                            "`thinking` block. ——thinking 块的内容被改过；请原样回传。")
+                            "`thinking` block. ——thinking 块的内容被改过；请原样回传。",
+                            f"400 invalid_request_error (simulated): messages.{i}.content.{j}: Invalid `signature` "
+                            "in `thinking` block. -- The thinking block's content was changed; send it back "
+                            "unchanged."))
                     if key != keys[i] or (prev is not None and prev != rec_prev):
-                        raise MockBadRequestError(_BOUND_MSG.format(i=i, j=j))
+                        raise MockBadRequestError(_bound_msg(i, j))
                 prev = sig
         return prev
 
-    # ----- 构造响应 -----
+    # ----- building responses -----
     def _new_id(self, prefix):
         self._ids += 1
         return f"{prefix}_mock_{self._ids:04d}"
@@ -1086,7 +1215,7 @@ class MockLLM:
                            stop_sequence=None, stop_details=details,
                            usage=Usage(input_tokens=in_tok, output_tokens=out_tok,
                                        cache_creation_input_tokens=0, cache_read_input_tokens=0))
-        if sig is not None:      # 记下这个 thinking 块属于哪段对话（下次回传时核对）
+        if sig is not None:      # remember which conversation this thinking block belongs to (checked when it comes back)
             self._bindings[sig] = (self._cur["keys"][-1], self._cur["last_sig"], content[0].thinking)
         self.n_calls += 1
         self.total_input_tokens += in_tok
@@ -1097,11 +1226,11 @@ class MockLLM:
         return resp
 
     def _refuse(self, kwargs, meta):
-        """拒答：HTTP 200、stop_reason "refusal"；content 里可能只有中断前的半句话（不是答案）。"""
+        """Refusal: HTTP 200, stop_reason "refusal"; content may hold only half a sentence from before the stop (not an answer)."""
         return self._respond(kwargs, texts=[_REFUSAL_PARTIAL], stop_reason="refusal", thinking=False, meta=meta)
 
     def _truncate(self, kwargs, text, meta):
-        """被 max_tokens 截断：stop_reason "max_tokens"，文字停在半句。"""
+        """Cut off by max_tokens: stop_reason "max_tokens", the text stops mid-sentence."""
         partial = text[: max(8, len(text) // 2)].rstrip()
         return self._respond(kwargs, texts=[partial], stop_reason="max_tokens",
                              thought="Working out the first step.", meta=meta)
@@ -1115,7 +1244,7 @@ class MockLLM:
 
     @staticmethod
     def _evidence_text(messages, item):
-        """除题面以外，对话里 user 一侧出现过的全部文字（工具结果、workflow 的笔记）。"""
+        """All text on the user side of the conversation except the question itself (tool results, workflow notes)."""
         q = re.sub(r"\s+", " ", item["question"])
         parts = []
         for m in messages:
@@ -1134,7 +1263,7 @@ class MockLLM:
         return ""
 
     def _final_text(self, item, mock, messages, text):
-        """标准答案的最后一步：如果工具结果里找不到应有的证据，就像真实模型一样只能瞎猜。"""
+        """The reference trajectory's last step: if the expected evidence isn't in the tool results, guess, as a real model would have to."""
         ev = self._evidence_text(messages, item)
         missing = [r for r in _requirements(item) if not _contains(ev, r)]
         if missing:
@@ -1142,9 +1271,9 @@ class MockLLM:
                     f"Final answer: {mock['guess']}"), missing
         return text, []
 
-    # ----- 主入口 -----
+    # ----- main entry point -----
     def create(self, **kwargs):
-        """与 ``client.messages.create(...)`` 同签名（只接受关键字参数）；返回 MockMessage。"""
+        """Same signature as ``client.messages.create(...)`` (keyword arguments only); returns a MockMessage."""
         turns, keys, last_sig = self._validate(kwargs)
         self._cur = {"keys": keys, "last_sig": last_sig}
         messages = kwargs["messages"]
@@ -1153,12 +1282,12 @@ class MockLLM:
             system = " ".join(str(_bget(b, "text", "")) for b in system)
         step_name = next((k for k, p in WORKFLOW_PROMPTS.items() if p in system), None)
         mode = "workflow" if step_name else ("agent" if kwargs.get("tools") else "direct")
-        if kwargs["max_tokens"] == 0:                      # 缓存预热：只做 prefill，不生成
+        if kwargs["max_tokens"] == 0:                      # cache pre-warming: prefill only, no generation
             return self._respond(kwargs, stop_reason="max_tokens", prewarm=True,
                                  meta={"qid": None, "mode": mode, "step": "prewarm"})
         item = self._find_item(messages)
         if item is None:
-            return self._respond(kwargs, texts=[_UNKNOWN_REPLY], meta={"qid": None, "mode": mode})
+            return self._respond(kwargs, texts=[_unknown_reply()], meta={"qid": None, "mode": mode})
         mock = item["mock"]
         meta = {"qid": item["id"], "mode": mode}
         if mode == "workflow":
@@ -1173,14 +1302,16 @@ class MockLLM:
         messages = kwargs["messages"]
         meta["step"] = k
         if k >= _MAX_CALLS_PER_CONVERSATION:
-            raise MockLoopGuardError(
-                f"同一段对话已经调用了 {k} 次 MockLLM——你的 Agent 循环多半没有最大步数保护（max_steps）。")
+            raise MockLoopGuardError(tr(
+                f"同一段对话已经调用了 {k} 次 MockLLM——你的 Agent 循环多半没有最大步数保护（max_steps）。",
+                f"MockLLM has been called {k} times in one conversation; your agent loop probably has no "
+                "maximum-step guard (max_steps)."))
         fault = self._fault(item["id"], "agent")
         gold = mock["agent"]
         tool_choice = kwargs.get("tool_choice") or {}
         if fault == "refusal":
             return self._refuse(kwargs, meta)
-        if tool_choice.get("type") == "none":              # 不允许调用工具：只能不查资料直接作答
+        if tool_choice.get("type") == "none":              # no tools allowed: answer directly without looking anything up
             return self._respond(kwargs, texts=[mock["direct"]],
                                  thought="Tools are turned off for this request, so I answer without them.",
                                  meta=meta)
@@ -1278,33 +1409,34 @@ class MockLLM:
 
 
 # ---------------------------------------------------------------------------
-# 后端选择
+# Backend selection
 # ---------------------------------------------------------------------------
 
 
 def _load_colab_secret():
-    """在 Colab 上把 Secrets 里的 ANTHROPIC_API_KEY 读进环境变量（不打印、不返回密钥）。"""
+    """On Colab, read ANTHROPIC_API_KEY from Secrets into the environment (never prints or returns the key)."""
     if os.environ.get("ANTHROPIC_API_KEY"):
         return
     try:
-        from google.colab import userdata      # noqa: PLC0415 （只在 Colab 上存在）
+        from google.colab import userdata      # noqa: PLC0415 (exists only on Colab)
         key = userdata.get("ANTHROPIC_API_KEY")
         if key:
             os.environ["ANTHROPIC_API_KEY"] = key
-    except Exception:                          # noqa: BLE001 —— 不在 Colab、没有该 Secret 或未授权
+    except Exception:                          # noqa: BLE001 -- not on Colab, no such Secret, or no access
         pass
 
 
 def make_backend(prefer="claude", mock_faults="demo", verbose=True):
-    """返回一个有 ``.create(...)`` 方法的后端。
+    """Return a backend with a ``.create(...)`` method.
 
-    - prefer="claude"、环境变量（或 Colab Secrets）里有 ANTHROPIC_API_KEY、且装了 anthropic →
-      返回真实的 ``anthropic.Anthropic().messages``（每次调用都会计费）；
-    - 否则（或 prefer="mock"、或环境变量 Z2R_LLM_BACKEND=mock）→ 返回 ``MockLLM(faults=mock_faults)``，
-      默认 "demo"：一个按剧本作答、在 8 处预先注入了典型错误的模拟模型（讲义演示用）；
-      作业用 ``mock_faults="homework"``（另一份故障分布）。CI 永远走这一支。
+    - prefer="claude", ANTHROPIC_API_KEY in the environment (or Colab Secrets), and anthropic installed ->
+      the real ``anthropic.Anthropic().messages`` (every call is billed);
+    - otherwise (or with prefer="mock", or the environment variable Z2R_LLM_BACKEND=mock) ->
+      ``MockLLM(faults=mock_faults)``, by default "demo": a simulated model that follows a script, with
+      typical mistakes injected in 8 places (for the lecture demo); the homework uses
+      ``mock_faults="homework"`` (a different fault distribution). CI always takes this branch.
 
-    密钥只从环境变量 / Colab Secrets 读取，本函数从不打印或返回它。
+    The key is only read from the environment / Colab Secrets; this function never prints or returns it.
     """
     force_mock = prefer == "mock" or os.environ.get("Z2R_LLM_BACKEND", "").lower() == "mock"
     if not force_mock:
@@ -1312,12 +1444,21 @@ def make_backend(prefer="claude", mock_faults="demo", verbose=True):
         if os.environ.get("ANTHROPIC_API_KEY") and importlib.util.find_spec("anthropic") is not None:
             import anthropic                     # noqa: PLC0415
             if verbose:
-                print(f"后端：真实 Claude API（模型 {MODEL}）——每次调用都会计费")
+                print(tr(f"后端：真实 Claude API（模型 {MODEL}）——每次调用都会计费",
+                         f"Backend: the real Claude API (model {MODEL}); every call is billed"))
             return anthropic.Anthropic().messages
     if verbose:
-        why = "已指定使用 mock" if force_mock else "未检测到 ANTHROPIC_API_KEY"
-        extra = {"demo": "，模拟一个偶尔犯错的模型（讲义演示用的 agents.DEMO_FAULTS）",
-                 "homework": "，模拟一个偶尔犯错的模型（作业用的故障分布，与讲义演示不同）"}
+        if force_mock:
+            why = tr("已指定使用 mock", "mock was requested")
+        else:
+            why = tr("未检测到 ANTHROPIC_API_KEY", "no ANTHROPIC_API_KEY found")
+        extra = {"demo": tr("，模拟一个偶尔犯错的模型（讲义演示用的 agents.DEMO_FAULTS）",
+                            ", simulating a model that sometimes makes mistakes with agents.DEMO_FAULTS, "
+                            "the lecture demo's faults"),
+                 "homework": tr("，模拟一个偶尔犯错的模型（作业用的故障分布，与讲义演示不同）",
+                                ", simulating a model that sometimes makes mistakes with the homework's fault "
+                                "distribution, which differs from the lecture demo's")}
         extra = extra.get(mock_faults, "") if isinstance(mock_faults, str) else ""
-        print(f"后端：MockLLM（{why}{extra}；它的准确率是剧本写的，不代表真实模型）")
+        print(tr(f"后端：MockLLM（{why}{extra}；它的准确率是剧本写的，不代表真实模型）",
+                 f"Backend: MockLLM ({why}{extra}; its accuracy is scripted and doesn't represent a real model)"))
     return MockLLM(faults=mock_faults)

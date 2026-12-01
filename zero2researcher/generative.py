@@ -1,22 +1,26 @@
 """Generative-modelling toolkit for weeks 16-17 (Flow Matching, DDPM, classifier-free guidance).
 
-课程不教但绕不开的部分都在这里：2D 玩具分布、2D 样本质量指标、Flow Matching 与 DDPM 之间的
-时间/参数化换算、小型 U-Net、MNIST 张量，以及判定生成数字用的小分类器。
+This module holds the parts the course doesn't teach but can't do without: 2D toy distributions,
+2D sample-quality metrics, time/parameterization conversions between Flow Matching and DDPM,
+a small U-Net, MNIST tensors, and a small classifier for judging generated digits.
 
-**课程要教的部分不在这里**（学习者自己写）：Flow Matching 的插值与速度目标、训练循环、欧拉采样、
-DDPM 的 ᾱ 调度与祖先采样、classifier-free guidance 的组合公式。
+**What the course teaches is not here** (learners write it themselves): the Flow Matching
+interpolation and velocity target, the training loop, Euler sampling, the DDPM ᾱ schedule and
+ancestral sampling, and the classifier-free guidance combination formula.
 
-全课程统一的两套约定（第 16–17 周讲义）::
+The two conventions used throughout the course (week 16-17 lectures)::
 
-    Flow Matching（MIT 6.S184 讲义约定）:  x_t = t * x_data + (1 - t) * eps    t = 0 是噪声，t = 1 是数据
-                                           速度目标 velocity = x_data - eps
-    DDPM（Ho, Jain & Abbeel 2020 约定）:     x   = sqrt(abar) * x_data + sqrt(1 - abar) * eps
-                                           时间 0 是数据；abar（ᾱ）越小噪声越多
+    Flow Matching (MIT 6.S184 lecture notes):  x_t = t * x_data + (1 - t) * eps    t = 0 is noise, t = 1 is data
+                                               velocity target velocity = x_data - eps
+    DDPM (Ho, Jain & Abbeel 2020):             x   = sqrt(abar) * x_data + sqrt(1 - abar) * eps
+                                               time 0 is data; the smaller abar (ᾱ), the more noise
 
-两套约定的时间方向相反。本模块的换算函数一律用 ᾱ（``alpha_bar``）描述 DDPM 一侧的噪声水平，
-所以与具体的 β 调度无关；参数名带约定后缀（``t_fm``、``alpha_bar``），从命名上杜绝混用。
+The two conventions run time in opposite directions. The conversion functions in this module
+always describe the DDPM-side noise level with ᾱ (``alpha_bar``), so they don't depend on any
+particular β schedule; parameter names carry the convention as a suffix (``t_fm``, ``alpha_bar``)
+so the two can't be mixed up by accident.
 
-数据与指标函数接收、返回 float32 的 torch 张量（指标返回 Python float）。
+Data and metric functions take and return float32 torch tensors (metrics return Python floats).
 """
 import math
 
@@ -24,6 +28,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from . import tr
 
 __all__ = [
     "sample_moons", "sample_gaussian_mixture", "gaussian_mixture_means", "sample_checkerboard",
@@ -35,8 +41,8 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# 随机数：rng 可以是 None（用 torch 的全局随机数，受 torch.manual_seed 控制）、
-# 一个整数种子，或一个 torch.Generator
+# Randomness: rng can be None (torch's global RNG, controlled by torch.manual_seed),
+# an integer seed, or a torch.Generator
 # ---------------------------------------------------------------------------
 def _generator(rng):
     if rng is None:
@@ -47,17 +53,20 @@ def _generator(rng):
 
 
 # ---------------------------------------------------------------------------
-# 2D 玩具分布（全部独立同分布采样，返回 (n, 2) float32 张量）
+# 2D toy distributions (all sampled i.i.d., returned as (n, 2) float32 tensors)
 # ---------------------------------------------------------------------------
 def sample_moons(n, noise=0.05, scale=3.5, rng=None):
-    """两个交错的半月（"月牙"），**独立同分布**版本。
+    """Two interleaving half-moons, **i.i.d.** version.
 
-    与 ``sklearn.datasets.make_moons`` 形状相同（上弧 (cos θ, sin θ)，下弧 (1 − cos θ, 0.5 − sin θ)，
-    再加各向同性高斯噪声 ``noise``），但每个点**独立地**随机选一条弧、随机取角度 θ ~ U(0, π)。
-    make_moons 沿弧用 ``np.linspace`` 等距放点，两次调用的样本不是独立同分布，会让"真样本 vs 真样本"
-    的能量距离稳定地偏到约 −0.004（第六阶段调研报告 4.4）；用这个版本，噪声地板才在 0 附近。
+    Same shape as ``sklearn.datasets.make_moons`` (upper arc (cos θ, sin θ), lower arc
+    (1 − cos θ, 0.5 − sin θ), plus isotropic Gaussian noise ``noise``), but each point picks an arc
+    and an angle θ ~ U(0, π) **independently** at random. make_moons places points evenly along the
+    arcs with ``np.linspace``, so two calls don't give i.i.d. samples, and the "real vs real" energy
+    distance is consistently biased to about −0.004 (stage-6 research report §4.4); with this
+    version the noise floor sits near 0.
 
-    最后乘 ``scale`` 并平移到原点附近（默认 3.5 倍，数据尺度与 N(0, I) 的噪声相当）。
+    Finally the points are multiplied by ``scale`` and shifted to near the origin (3.5 by default,
+    so the data scale is comparable to N(0, I) noise).
     """
     g = _generator(rng)
     upper = torch.rand(n, generator=g) < 0.5
@@ -69,16 +78,17 @@ def sample_moons(n, noise=0.05, scale=3.5, rng=None):
 
 
 def gaussian_mixture_means(k=2, radius=3.0):
-    """k 个分量的中心：均匀排在半径为 radius 的圆上，第 j 个在角度 2πj/k 处。返回 (k, 2) 张量。"""
+    """Centers of the k components: evenly spaced on a circle of radius ``radius``, the j-th at angle 2πj/k. Returns a (k, 2) tensor."""
     angles = torch.arange(k, dtype=torch.float32) * (2 * math.pi / k)
     return radius * torch.stack([torch.cos(angles), torch.sin(angles)], dim=1)
 
 
 def sample_gaussian_mixture(n, k=2, radius=3.0, std=0.7, rng=None, return_labels=False):
-    """k 个等权、各向同性的高斯分量（中心见 ``gaussian_mixture_means``），每个点独立选分量。
+    """k equally weighted isotropic Gaussian components (centers from ``gaussian_mixture_means``); each point picks its component independently.
 
-    默认 k=2：中心 (±3, 0)、标准差 0.7（调研报告的双高斯）。第 17 周条件生成用
-    ``k=3, radius=1.5, std=0.8``（三个刻意重叠的高斯）。``return_labels=True`` 时同时返回分量编号 (n,)。
+    Default k=2: centers (±3, 0), standard deviation 0.7 (the two-Gaussian set from the research
+    report). Week 17 conditional generation uses ``k=3, radius=1.5, std=0.8`` (three deliberately
+    overlapping Gaussians). With ``return_labels=True`` it also returns the component indices (n,).
     """
     g = _generator(rng)
     labels = torch.randint(0, k, (n,), generator=g)
@@ -87,10 +97,10 @@ def sample_gaussian_mixture(n, k=2, radius=3.0, std=0.7, rng=None, return_labels
 
 
 def sample_checkerboard(n, rng=None):
-    """8 个格子的棋盘格，范围 [−4, 4]²。
+    """A checkerboard with 8 squares, on [−4, 4]².
 
-    改写自 FFJORD ``lib/toy_data.py`` 的 ``checkerboard``（rtqichen/ffjord，MIT License，
-    Copyright (c) 2018 Ricky Tian Qi Chen and Will Grathwohl）：numpy → torch，加 rng 参数。
+    Adapted from ``checkerboard`` in FFJORD's ``lib/toy_data.py`` (rtqichen/ffjord, MIT License,
+    Copyright (c) 2018 Ricky Tian Qi Chen and Will Grathwohl): numpy → torch, plus an rng argument.
     """
     g = _generator(rng)
     x1 = torch.rand(n, generator=g) * 4 - 2
@@ -100,10 +110,12 @@ def sample_checkerboard(n, rng=None):
 
 
 def sample_spiral(n, noise=0.1, rng=None):
-    """两条交织的螺旋臂（约 1.5 圈）。
+    """Two intertwined spiral arms (about 1.5 turns).
 
-    改写自 FFJORD ``lib/toy_data.py`` 的 ``2spirals``（MIT License，版权同上）：numpy → torch；
-    原版前一半点画一条臂、后一半画另一条，这里改成每个点**独立地**随机选臂（保证独立同分布）。
+    Adapted from ``2spirals`` in FFJORD's ``lib/toy_data.py`` (MIT License, same copyright as above):
+    numpy → torch. The original draws one arm from the first half of the points and the other arm
+    from the second half; here each point picks its arm **independently** at random (so the samples
+    are i.i.d.).
     """
     g = _generator(rng)
     r = torch.sqrt(torch.rand(n, generator=g)) * 540 * (2 * math.pi) / 360
@@ -115,7 +127,7 @@ def sample_spiral(n, noise=0.1, rng=None):
 
 
 # ---------------------------------------------------------------------------
-# 2D 样本质量指标
+# 2D sample-quality metrics
 # ---------------------------------------------------------------------------
 def _as_2d_float64(a):
     if isinstance(a, torch.Tensor):
@@ -130,25 +142,30 @@ def _cdist(a, b):
 
 
 def energy_distance(x, y):
-    """两组样本之间的能量距离（Székely & Rizzo 2013），**平方形式、U 统计量**估计。
+    """Energy distance between two sets of samples (Székely & Rizzo 2013), **squared form, U-statistic** estimate.
 
         E(X, Y) = 2·E‖X − Y‖ − E‖X − X'‖ − E‖Y − Y'‖
 
-    总体上 E ≥ 0，且当且仅当两个分布相同时 E = 0。这里组内两项都去掉了对角线（自己到自己的距离 0），
-    除以 n(n − 1)，是无偏的 U 统计量——所以两组样本来自同一分布时，估计值在 0 上下波动，
-    **可以是很小的负数**（n = 2000 时"真 vs 真"的标准差约 0.002–0.005，随数据而变：
-    本机 150 对独立样本，螺旋约 0.002、月牙与棋盘格约 0.003、双高斯约 0.004–0.005）。
+    In the population E ≥ 0, with E = 0 if and only if the two distributions are the same. Here
+    both within-set terms drop the diagonal (each point's zero distance to itself) and divide by
+    n(n − 1), which makes this an unbiased U-statistic. So when both sets come from the same
+    distribution, the estimate fluctuates around 0 and **can be slightly negative** (with n = 2000
+    the "real vs real" standard deviation is about 0.002–0.005 and depends on the data: over 150
+    pairs of independent samples on our machine, about 0.002 for the spiral, about 0.003 for the
+    moons and the checkerboard, and about 0.004–0.005 for the two Gaussians).
 
-    注意：``scipy.stats.energy_distance`` 只支持 1D，而且返回的是上式的平方根，与这里不可直接比较。
-    能量距离对"整体位置与尺度"敏感，对"细结构"（例如棋盘格塌成一团）不敏感——课程同时报告
-    ``knn_precision``。数值随数据尺度变化，不同数据集之间的能量距离不可比较。
+    Note: ``scipy.stats.energy_distance`` only supports 1D and returns the square root of the
+    quantity above, so it isn't directly comparable. Energy distance is sensitive to overall
+    position and scale but not to fine structure (for example a checkerboard collapsing into a
+    blob), which is why the course also reports ``knn_precision``. The value depends on the data
+    scale, so energy distances aren't comparable across datasets.
 
-    x: (n, d)，y: (m, d)，张量或数组；返回 Python float。
+    x: (n, d), y: (m, d), tensors or arrays; returns a Python float.
     """
     x, y = _as_2d_float64(x), _as_2d_float64(y)
     n, m = len(x), len(y)
     if n < 2 or m < 2:
-        raise ValueError("每组至少需要 2 个样本")
+        raise ValueError(tr("每组至少需要 2 个样本", "each set needs at least 2 samples"))
     dxy = _cdist(x, y).mean()
     dxx = _cdist(x, x).sum() / (n * (n - 1))
     dyy = _cdist(y, y).sum() / (m * (m - 1))
@@ -159,22 +176,25 @@ def _knn_radii(points, k, chunk=2048):
     radii = []
     for i in range(0, len(points), chunk):
         d = _cdist(points[i:i + chunk], points)
-        radii.append(d.kthvalue(k + 1, dim=1).values)   # 第 1 小是自己（距离 0），所以取第 k+1 小
+        radii.append(d.kthvalue(k + 1, dim=1).values)   # the smallest is the point itself (distance 0), so take the (k+1)-th smallest
     return torch.cat(radii)
 
 
 def knn_precision(samples, reference, k=5):
-    """k-NN precision（Kynkäänniemi et al. 2019, "Improved Precision and Recall Metric for
-    Assessing Generative Models" 的口径）：生成样本中，落在**某个真实样本的 k-NN 球**内的比例。
+    """k-NN precision (as defined in Kynkäänniemi et al. 2019, "Improved Precision and Recall Metric for
+    Assessing Generative Models"): the fraction of generated samples that fall inside **some real sample's k-NN ball**.
 
-    每个真实点的球半径 = 它到第 k 个最近的其他真实点的距离；球的并集近似"真实数据所在的地方"。
-    precision 衡量"生成的点有多少画在了数据该在的地方"（1 = 没有画到空白处）；
-    它不管有没有漏掉模式——那由 ``knn_recall`` 衡量。取值 [0, 1]，越大越好。
+    Each real point's ball radius is its distance to its k-th nearest other real point; the union
+    of the balls approximates "where the real data lives". Precision measures how many generated
+    points landed where the data should be (1 = none drawn in empty space). It ignores missed
+    modes; ``knn_recall`` measures those. Range [0, 1], higher is better.
 
-    与原文的区别：原文默认 k = 3，在 VGG-16 特征空间里算，每组 5 万个样本；本课程直接在 2D 坐标上算、
-    每组约 2000 个点，默认取 k = 5——点少时 k = 3 的球很细，连"真 vs 真"也只有约 0.96–0.98，
-    k = 5 让它接近 1（本机四份 2D 数据 0.99–1.00），"满分"更好读。k 越大球越大、precision 越高，
-    所以只有同一个 k 下的数值可以比较。
+    Differences from the paper: the paper defaults to k = 3, computed in VGG-16 feature space with
+    50,000 samples per set. This course works directly on 2D coordinates with about 2000 points per
+    set and defaults to k = 5. With few points the k = 3 balls are thin, and even "real vs real"
+    only reaches about 0.96–0.98; k = 5 brings it close to 1 (0.99–1.00 on our machine for the four
+    2D datasets), so a "perfect score" is easier to read. A larger k means larger balls and higher
+    precision, so only values computed with the same k are comparable.
     """
     samples, reference = _as_2d_float64(samples), _as_2d_float64(reference)
     radii = _knn_radii(reference, k)
@@ -186,15 +206,15 @@ def knn_precision(samples, reference, k=5):
 
 
 def knn_recall(samples, reference, k=5):
-    """k-NN recall：真实样本中，落在某个**生成样本**的 k-NN 球内的比例（衡量有没有漏掉模式）。
+    """k-NN recall: the fraction of real samples that fall inside some **generated sample's** k-NN ball (measures missed modes).
 
-    就是把 ``knn_precision`` 的两组样本对调。取值 [0, 1]，越大越好。
+    It is ``knn_precision`` with the two sets swapped. Range [0, 1], higher is better.
     """
     return knn_precision(reference, samples, k)
 
 
 # ---------------------------------------------------------------------------
-# Flow Matching（t=0 噪声）与 DDPM（时间 0 = 数据）之间的换算
+# Conversions between Flow Matching (t=0 is noise) and DDPM (time 0 is data)
 # ---------------------------------------------------------------------------
 def _t(v, like=None):
     if isinstance(v, torch.Tensor):
@@ -205,28 +225,30 @@ def _t(v, like=None):
 
 
 def fm_to_ddpm_time(t_fm):
-    """FM 时间 t（t=0 噪声）→ 噪声水平相同的 DDPM ᾱ。
+    """FM time t (t=0 is noise) → the DDPM ᾱ with the same noise level.
 
-    "噪声水平相同"指信噪比相同：FM 状态 t·x + (1−t)·ε 的信噪比是 t²/(1−t)²，DDPM 状态的是 ᾱ/(1−ᾱ)。
-    令两者相等得 ᾱ = t² / (t² + (1−t)²)。注意这**不是**简单的 1 − t：两条路径的噪声随时间变化的方式不同。
+    "Same noise level" means the same signal-to-noise ratio: the FM state t·x + (1−t)·ε has SNR
+    t²/(1−t)², and the DDPM state has ᾱ/(1−ᾱ). Setting them equal gives ᾱ = t² / (t² + (1−t)²).
+    Note that this is **not** simply 1 − t: the noise changes over time differently on the two paths.
     """
     t = _t(t_fm)
     return t ** 2 / (t ** 2 + (1 - t) ** 2)
 
 
 def ddpm_to_fm_time(alpha_bar):
-    """DDPM 的 ᾱ → 信噪比相同的 FM 时间 t = √ᾱ / (√ᾱ + √(1−ᾱ))（``fm_to_ddpm_time`` 的反函数）。"""
+    """DDPM ᾱ → the FM time with the same SNR, t = √ᾱ / (√ᾱ + √(1−ᾱ)) (the inverse of ``fm_to_ddpm_time``)."""
     ab = _t(alpha_bar)
     a, s = ab.sqrt(), (1 - ab).sqrt()
     return a / (a + s)
 
 
 def ddpm_to_fm(x_ddpm, alpha_bar):
-    """DDPM 状态 x = √ᾱ·x_data + √(1−ᾱ)·ε → 同一对 (x_data, ε) 在 FM 路径上的状态。
+    """DDPM state x = √ᾱ·x_data + √(1−ᾱ)·ε → the state of the same (x_data, ε) pair on the FM path.
 
-    返回 (x_fm, t_fm)，其中 x_fm = x_ddpm / (√ᾱ + √(1−ᾱ))，t_fm = √ᾱ / (√ᾱ + √(1−ᾱ))。
-    两个状态只差一个缩放因子：数据与噪声的"配方比例"相同，所以 ε 与 x_data 在两种语言里是同一个东西。
-    alpha_bar 可以是数或能与 x_ddpm 广播的张量（例如 (B, 1) 或 (B, 1, 1, 1)）。
+    Returns (x_fm, t_fm), where x_fm = x_ddpm / (√ᾱ + √(1−ᾱ)) and t_fm = √ᾱ / (√ᾱ + √(1−ᾱ)).
+    The two states differ only by a scale factor: the "recipe" ratio of data to noise is the same,
+    so ε and x_data mean the same thing in both languages.
+    alpha_bar can be a number or a tensor that broadcasts with x_ddpm (e.g. (B, 1) or (B, 1, 1, 1)).
     """
     ab = _t(alpha_bar, x_ddpm)
     a, s = ab.sqrt(), (1 - ab).sqrt()
@@ -234,7 +256,7 @@ def ddpm_to_fm(x_ddpm, alpha_bar):
 
 
 def fm_to_ddpm(x_fm, t_fm):
-    """FM 状态 x = t·x_data + (1−t)·ε → DDPM 状态；返回 (x_ddpm, alpha_bar)。``ddpm_to_fm`` 的反函数。"""
+    """FM state x = t·x_data + (1−t)·ε → DDPM state; returns (x_ddpm, alpha_bar). The inverse of ``ddpm_to_fm``."""
     t = _t(t_fm, x_fm)
     c = 1.0 / torch.sqrt(t ** 2 + (1 - t) ** 2)
     return c * x_fm, (c * t) ** 2
@@ -244,37 +266,48 @@ _PARAMS = {"fm": ("eps", "data", "velocity", "score"), "ddpm": ("eps", "data", "
 
 
 def convert_prediction(pred, x_t, from_param, to_param, *, t_fm=None, alpha_bar=None):
-    """在同一个状态 x_t 上，把网络的一种预测换算成另一种。
+    """Convert one kind of network prediction into another, at the same state x_t.
 
-    **恰好给一个**时间参数，它同时指明约定：
+    Give **exactly one** time argument; it also tells which convention you mean:
 
-    - ``t_fm=``：FM 约定，x_t = t·data + (1−t)·ε。可用参数化 ``"eps"``（噪声 ε）、``"data"``（干净数据）、
-      ``"velocity"``（FM 速度 u = data − ε，第 16 周网络的输出）、``"score"``。
-    - ``alpha_bar=``：DDPM 约定，x_t = √ᾱ·data + √(1−ᾱ)·ε。可用 ``"eps"``、``"data"``、
-      ``"v"``（Salimans & Ho 2022 的 v-prediction：v = √ᾱ·ε − √(1−ᾱ)·data）、``"score"``。
+    - ``t_fm=``: FM convention, x_t = t·data + (1−t)·ε. Parameterizations: ``"eps"`` (the noise ε),
+      ``"data"`` (clean data), ``"velocity"`` (the FM velocity u = data − ε, what the week 16
+      network outputs), and ``"score"``.
+    - ``alpha_bar=``: DDPM convention, x_t = √ᾱ·data + √(1−ᾱ)·ε. Parameterizations: ``"eps"``,
+      ``"data"``, ``"v"`` (the v-prediction of Salimans & Ho 2022: v = √ᾱ·ε − √(1−ᾱ)·data), and ``"score"``.
 
-    ``"score"`` 是该约定下 x_t 的分布的 score ∇log p_t(x_t) 的估计。记数据系数 a、噪声系数 σ
-    （FM：a = t、σ = 1 − t；DDPM：a = √ᾱ、σ = √(1−ᾱ)），则 score = −ε/σ；反过来 ε = −σ·score，
-    data = (x_t + σ²·score)/a（Tweedie 公式）。所以"预测噪声"就是在做（按 σ² 加权的）去噪 score matching。
+    ``"score"`` is an estimate of the score ∇log p_t(x_t) of x_t's distribution under that
+    convention. Write the data coefficient as a and the noise coefficient as σ (FM: a = t,
+    σ = 1 − t; DDPM: a = √ᾱ, σ = √(1−ᾱ)). Then score = −ε/σ; conversely ε = −σ·score and
+    data = (x_t + σ²·score)/a (Tweedie's formula). So "predicting the noise" is (σ²-weighted)
+    denoising score matching.
 
-    思路：任何一种预测加上 x_t，都能解出 (data, ε) 这一对，再由这一对算出想要的参数化。
-    特别提醒：(1) 用 "data" 而不是 "x0" 命名干净数据——FM 文献里 x0 往往指噪声；
-    (2) v-prediction 的 v **不是** FM 的速度（它是 DDPM 约定下、方向"数据→噪声"的量）；
-    (3) 第三套约定（例如 Google DeepMind 博客 *Diffusion Meets Flow Matching*）把速度定义成 ε − x，
-    与这里的 data − ε 正好差一个负号。
-    (4) 从 ε 求 data 要除以 t（或 √ᾱ），在纯噪声端会把误差放大很多倍。
-    (5) score 依约定而不同：同一对 (data, ε) 在两套约定里 ε 相同，score 却差一个倍数——
-    FM 状态 = DDPM 状态 ÷ k（k = √ᾱ + √(1−ᾱ)，见 ``ddpm_to_fm``），所以 score_FM = k·score_DDPM。
-    在数据端 σ → 0，由 ε 求 score 要除以 σ，会发散。
+    The idea: any prediction together with x_t determines the pair (data, ε), and from that pair
+    you can compute whichever parameterization you want.
+    Watch out: (1) clean data is named "data", not "x0", because in the FM literature x0 often
+    means the noise; (2) the v of v-prediction is **not** the FM velocity (it is a DDPM-convention
+    quantity pointing from data to noise); (3) a third convention (e.g. the Google DeepMind blog
+    post *Diffusion Meets Flow Matching*) defines the velocity as ε − x, exactly the negative of
+    data − ε used here; (4) getting data from ε divides by t (or √ᾱ), which magnifies errors many
+    times over at the pure-noise end; (5) the score depends on the convention: the same
+    (data, ε) pair has the same ε in both conventions, but the scores differ by a factor.
+    The FM state = DDPM state ÷ k (k = √ᾱ + √(1−ᾱ), see ``ddpm_to_fm``), so score_FM = k·score_DDPM.
+    At the data end σ → 0, and getting the score from ε divides by σ, so it blows up.
     """
     if (t_fm is None) == (alpha_bar is None):
-        raise ValueError("恰好给一个时间参数：t_fm=（FM 约定，t=0 噪声）或 alpha_bar=（DDPM 约定）")
+        raise ValueError(tr("恰好给一个时间参数：t_fm=（FM 约定，t=0 噪声）或 alpha_bar=（DDPM 约定）",
+                            "give exactly one time argument: t_fm= (FM convention, t=0 is noise) "
+                            "or alpha_bar= (DDPM convention)"))
     conv = "fm" if t_fm is not None else "ddpm"
     for p in (from_param, to_param):
         if p not in _PARAMS[conv]:
-            raise ValueError(f"{conv.upper()} 约定下的参数化只有 {_PARAMS[conv]}，收到 {p!r}"
-                             + ("（FM 速度请用 t_fm=）" if p == "velocity" else "")
-                             + ("（v-prediction 请用 alpha_bar=）" if p == "v" else ""))
+            raise ValueError(tr(f"{conv.upper()} 约定下的参数化只有 {_PARAMS[conv]}，收到 {p!r}",
+                                f"the {conv.upper()} convention only has the parameterizations "
+                                f"{_PARAMS[conv]}; got {p!r}")
+                             + (tr("（FM 速度请用 t_fm=）", " (for the FM velocity, use t_fm=)")
+                                if p == "velocity" else "")
+                             + (tr("（v-prediction 请用 alpha_bar=）", " (for v-prediction, use alpha_bar=)")
+                                if p == "v" else ""))
     if conv == "fm":
         a = _t(t_fm, x_t)
         s = 1 - a
@@ -287,13 +320,13 @@ def convert_prediction(pred, x_t, from_param, to_param, *, t_fm=None, alpha_bar=
     elif from_param == "data":
         data = pred
         eps = (x_t - a * data) / s
-    elif from_param == "velocity":          # u = data − ε，且 a + s = 1
+    elif from_param == "velocity":          # u = data − ε, and a + s = 1
         data = x_t + s * pred
         eps = x_t - a * pred
-    elif from_param == "score":             # score = −ε/s（s 是噪声系数）；data 即 Tweedie (x_t + s²·score)/a
+    elif from_param == "score":             # score = −ε/s (s is the noise coefficient); data is Tweedie's (x_t + s²·score)/a
         eps = -s * pred
         data = (x_t + s ** 2 * pred) / a
-    else:                                   # "v" = a·ε − s·data，且 a² + s² = 1
+    else:                                   # "v" = a·ε − s·data, and a² + s² = 1
         data = a * x_t - s * pred
         eps = s * x_t + a * pred
     if to_param == "eps":
@@ -308,10 +341,10 @@ def convert_prediction(pred, x_t, from_param, to_param, *, t_fm=None, alpha_bar=
 
 
 # ---------------------------------------------------------------------------
-# 小型 U-Net（改编自 MIT 6.S184 2025 Lab 3 的 MNISTUNet）
+# Small U-Net (adapted from MNISTUNet in MIT 6.S184 2025 Lab 3)
 # ---------------------------------------------------------------------------
 class _FourierEncoder(nn.Module):
-    """随机 Fourier 特征的时间编码（MIT Lab 3 原样；其自身基于 lucidrains/denoising-diffusion-pytorch, MIT）。"""
+    """Random-Fourier-feature time encoding (unchanged from MIT Lab 3; itself based on lucidrains/denoising-diffusion-pytorch, MIT)."""
 
     def __init__(self, dim):
         super().__init__()
@@ -344,43 +377,50 @@ class _ResidualLayer(nn.Module):
 
 
 class SmallUNet(nn.Module):
-    """小型 U-Net：``model(x, t)`` 或 ``model(x, t, y)`` → 与 x 同形状的张量。
+    """A small U-Net: ``model(x, t)`` or ``model(x, t, y)`` → a tensor with the same shape as x.
 
-    课程把它当黑盒用，只需要懂输入输出：
+    The course uses it as a black box; you only need to understand its inputs and outputs:
 
-    - ``x``：(B, in_ch, img_size, img_size) 的图像（课程里是缩放到 [−1, 1] 的 MNIST）；
-    - ``t``：每张图一个时间，形状 (B,)、(B, 1)、(B, 1, 1, 1) 或一个数都行（内部展平成 (B,)）；
-      时间的**含义由训练方式决定**：FM 里是 t_fm（0 噪声），DDPM 里是 DDPM 时间（0 数据）；
-    - ``y``：类别标签 (B,)，整数 0…num_classes−1；**null（无条件）类别 = num_classes**，
-      即 ``model.null_class``。只有 ``num_classes`` 不是 None 时才需要（也才接受）y。
-    - 输出的含义也由训练决定：FM 训练出速度，DDPM 训练出噪声 ε。
+    - ``x``: images of shape (B, in_ch, img_size, img_size) (in the course, MNIST scaled to [−1, 1]);
+    - ``t``: one time per image, with shape (B,), (B, 1), (B, 1, 1, 1), or a single number (flattened
+      to (B,) internally); **what the time means depends on how you train**: t_fm (0 = noise) in FM,
+      DDPM time (0 = data) in DDPM;
+    - ``y``: class labels (B,), integers 0…num_classes−1; **the null (unconditional) class is
+      num_classes**, i.e. ``model.null_class``. Only needed (and only accepted) when
+      ``num_classes`` is not None.
+    - What the output means also depends on training: FM training gives a velocity, DDPM training
+      gives the noise ε.
 
-    结构：初始卷积 → 每一级 ``n_res`` 个残差层 + stride-2 卷积下采样 → 中间残差层 →
-    双线性上采样 + 卷积 + 加法 skip → 残差层 → 输出卷积；时间（与类别）嵌入经小 MLP 加到每个残差层的通道上。
-    通道数 ``channels[i] = base_ch · 2^i``，共 ``levels`` 级（默认 14×14 两级、28×28 三级）；
-    ``img_size`` 必须能被 2^(levels−1) 整除。参数量：
+    Architecture: initial conv → per level, ``n_res`` residual layers + a stride-2 conv to
+    downsample → middle residual layers → bilinear upsampling + conv + additive skip → residual
+    layers → output conv. Time (and class) embeddings go through a small MLP and are added to the
+    channels of every residual layer. Channel counts are ``channels[i] = base_ch · 2^i`` over
+    ``levels`` levels (by default two levels at 14×14 and three at 28×28); ``img_size`` must be
+    divisible by 2^(levels−1). Parameter counts:
 
-    =================================================  ===========
-    配置                                               参数量
-    =================================================  ===========
-    ``SmallUNet(img_size=14)``（base 32、2 级、n_res 1）   约 16 万
-    同上 + ``num_classes=10``                          约 17 万
-    ``SmallUNet(img_size=28, n_res=1)``（3 级）           约 69 万
-    ``SmallUNet(img_size=28, n_res=2)``（无条件）          约 119 万
-    同上 + ``num_classes=10``（= MIT 原配置）            约 123 万
-    =================================================  ===========
+    =====================================================  ===========
+    Configuration                                          Parameters
+    =====================================================  ===========
+    ``SmallUNet(img_size=14)`` (base 32, 2 levels, n_res 1)  ~160,000
+    same + ``num_classes=10``                              ~170,000
+    ``SmallUNet(img_size=28, n_res=1)`` (3 levels)           ~690,000
+    ``SmallUNet(img_size=28, n_res=2)`` (unconditional)      ~1.19 million
+    same + ``num_classes=10`` (= MIT's configuration)      ~1.23 million
+    =====================================================  ===========
 
-    MIT 原版 ``MNISTUNet([32, 64, 128], 2, 40, 40)`` 带类别嵌入，参数张量的形状与
-    ``SmallUNet(img_size=28, n_res=2, num_classes=10)`` 逐一相同（1,233,325 个参数）；
-    119 万是去掉类别支路之后的数。
+    MIT's original ``MNISTUNet([32, 64, 128], 2, 40, 40)`` has a class embedding, and its parameter
+    tensors match those of ``SmallUNet(img_size=28, n_res=2, num_classes=10)`` shape for shape
+    (1,233,325 parameters); 1.19 million is the count without the class branch.
 
-    出处与修改：改编自 MIT 6.S184（IAP 2025）Lab 3 的 ``MNISTUNet``
-    （https://github.com/eje24/iap-diffusion-labs ，``2025`` 分支；MIT License，
-    Copyright (c) 2025 Ezra Erives and Peter Holderrieth；许可全文见本文件末尾）。修改：
-    (1) BatchNorm → GroupNorm（避免 eval 模式下统计量随时间 t 漂移）；(2) 直接处理 28×28 或 14×14，
-    不再先放大到 32×32；(3) 通道数由 ``base_ch``/``levels`` 生成；(4) 类别嵌入可选，
-    ``num_classes=None`` 时整条类别支路不建；(5) 时间输入接受多种形状；(6) 无注意力层（原版也没有）。
-    Fourier 时间编码与残差层结构保持原样。
+    Source and changes: adapted from ``MNISTUNet`` in MIT 6.S184 (IAP 2025) Lab 3
+    (https://github.com/eje24/iap-diffusion-labs , branch ``2025``; MIT License,
+    Copyright (c) 2025 Ezra Erives and Peter Holderrieth; full license text at the end of this file).
+    Changes: (1) BatchNorm → GroupNorm (so statistics don't drift with time t in eval mode);
+    (2) works on 28×28 or 14×14 directly instead of first upscaling to 32×32; (3) channel counts
+    are generated from ``base_ch``/``levels``; (4) the class embedding is optional, and with
+    ``num_classes=None`` the whole class branch is not built; (5) the time input accepts several
+    shapes; (6) no attention layers (the original has none either).
+    The Fourier time encoding and the residual-layer structure are unchanged.
     """
 
     def __init__(self, in_ch=1, base_ch=32, levels=None, n_res=1, num_classes=None, img_size=14,
@@ -392,8 +432,10 @@ class SmallUNet(nn.Module):
             channels = [base_ch * 2 ** i for i in range(levels)]
         channels = list(channels)
         if img_size % (2 ** (len(channels) - 1)) != 0:
-            raise ValueError(f"img_size={img_size} 不能被 2^{len(channels) - 1} 整除："
-                             f"{len(channels)} 级 U-Net 要下采样 {len(channels) - 1} 次")
+            raise ValueError(tr(f"img_size={img_size} 不能被 2^{len(channels) - 1} 整除："
+                                f"{len(channels)} 级 U-Net 要下采样 {len(channels) - 1} 次",
+                                f"img_size={img_size} is not divisible by 2^{len(channels) - 1}: "
+                                f"a {len(channels)}-level U-Net downsamples {len(channels) - 1} time(s)"))
         self.img_size, self.in_ch, self.channels = img_size, in_ch, channels
         self.num_classes = num_classes
         self.null_class = num_classes
@@ -417,17 +459,22 @@ class SmallUNet(nn.Module):
         B = x.shape[0]
         t = torch.as_tensor(t, dtype=x.dtype, device=x.device).reshape(-1)
         if t.numel() == 1:
-            t = t.expand(B)                     # 一个数：所有图共用同一个时间（采样时的常见用法）
+            t = t.expand(B)                     # a single number: every image shares the same time (common when sampling)
         elif t.numel() != B:
-            raise ValueError(f"时间 t 应是一个数或每张图一个（共 {B} 个），实际有 {t.numel()} 个")
+            raise ValueError(tr(f"时间 t 应是一个数或每张图一个（共 {B} 个），实际有 {t.numel()} 个",
+                                f"time t should be a single number or one per image ({B} in all), "
+                                f"but it has {t.numel()}"))
         t_embed = self.time_embedder(t)
         if self.y_embedder is None:
             if y is not None:
-                raise ValueError("这是无条件模型（num_classes=None），不接受类别标签 y")
+                raise ValueError(tr("这是无条件模型（num_classes=None），不接受类别标签 y",
+                                    "this is an unconditional model (num_classes=None); it doesn't take class labels y"))
             y_embed = None
         else:
             if y is None:
-                raise ValueError(f"条件模型需要类别标签 y；无条件预测请传 null 类别 {self.null_class}")
+                raise ValueError(tr(f"条件模型需要类别标签 y；无条件预测请传 null 类别 {self.null_class}",
+                                    f"a conditional model needs class labels y; for an unconditional "
+                                    f"prediction, pass the null class {self.null_class}"))
             y_embed = self.y_embedder(torch.as_tensor(y, device=x.device).long().reshape(B))
         h = self.init_conv(x)
         skips = []
@@ -446,33 +493,35 @@ class SmallUNet(nn.Module):
 
 
 def count_parameters(model):
-    """可训练参数的总个数。"""
+    """Total number of trainable parameters."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 # ---------------------------------------------------------------------------
-# MNIST 张量
+# MNIST tensors
 # ---------------------------------------------------------------------------
 def downsample_mnist(x, size=14):
-    """把 28×28 的图像用平均池化缩小到 size×size（size 须整除 28，课程用 14）。
+    """Shrink 28×28 images to size×size with average pooling (size must divide 28; the course uses 14).
 
-    接受 (N, 28, 28) 或 (N, C, 28, 28)，返回 (N, C, size, size)。CPU 上 14×14 是"几分钟内训出
-    像样数字"的现实上限（第六阶段调研报告 5.6）。
+    Accepts (N, 28, 28) or (N, C, 28, 28) and returns (N, C, size, size). On a CPU, 14×14 is the
+    practical limit for "training decent-looking digits in a few minutes" (stage-6 research report §5.6).
     """
     x = torch.as_tensor(x).float()
     if x.dim() == 3:
         x = x[:, None]
     if x.shape[-1] % size != 0:
-        raise ValueError(f"size={size} 必须整除原图边长 {x.shape[-1]}")
+        raise ValueError(tr(f"size={size} 必须整除原图边长 {x.shape[-1]}",
+                            f"size={size} must divide the original image side {x.shape[-1]}"))
     k = x.shape[-1] // size
     return F.avg_pool2d(x, k) if k > 1 else x
 
 
 def load_mnist(size=14, train=True, n=None, seed=0):
-    """MNIST 图像与标签，缩放到 [−1, 1]（生成模型的惯例：背景 −1、笔画 +1）。
+    """MNIST images and labels, scaled to [−1, 1] (the generative-modelling convention: background −1, strokes +1).
 
-    返回 (x, y)：x 为 (N, 1, size, size) float32，y 为 (N,) int64。``n`` 不为 None 时按 ``seed``
-    固定地随机抽 n 张。首次调用下载到 ``data.download_root()``（约 11MB，各周共用）。
+    Returns (x, y): x is (N, 1, size, size) float32 and y is (N,) int64. If ``n`` is not None, draws
+    n images at random, fixed by ``seed``. The first call downloads to ``data.download_root()``
+    (about 11MB, shared across weeks).
     """
     from torchvision import datasets
     from . import data
@@ -481,10 +530,10 @@ def load_mnist(size=14, train=True, n=None, seed=0):
         try:
             ds = datasets.MNIST(root=data.download_root(), train=train, download=True)
             break
-        except Exception as e:  # noqa: BLE001  网络抖动时重试一次
+        except Exception as e:  # noqa: BLE001  retry once in case of a network hiccup
             if attempt == 2:
                 raise
-            print("MNIST 下载失败，重试一次：", e)
+            print(tr("MNIST 下载失败，重试一次：", "MNIST download failed, retrying once:"), e)
     x, y = ds.data, ds.targets.clone()
     if n is not None and n < len(x):
         idx = torch.randperm(len(x), generator=torch.Generator().manual_seed(seed))[:n]
@@ -494,10 +543,10 @@ def load_mnist(size=14, train=True, n=None, seed=0):
 
 
 # ---------------------------------------------------------------------------
-# 判定生成数字用的小分类器（第 10 周 SmallCNN 的结构）
+# A small classifier for judging generated digits (the week 10 SmallCNN architecture)
 # ---------------------------------------------------------------------------
 class DigitClassifier(nn.Module):
-    """两层 3×3 卷积（1→32→64，各接 ReLU 与 2×2 最大池化）+ 一个全连接层，输入 [−1, 1] 的 MNIST。"""
+    """Two 3×3 conv layers (1→32→64, each followed by ReLU and 2×2 max pooling) + one fully connected layer; input is MNIST in [−1, 1]."""
 
     def __init__(self, img_size=14):
         super().__init__()
@@ -513,14 +562,16 @@ class DigitClassifier(nn.Module):
 
 
 def train_mnist_classifier(size=14, epochs=1, seed=0, device="cpu", verbose=True):
-    """在完整 MNIST 训练集（6 万张，缩放到 [−1, 1]）上训练 ``DigitClassifier``，返回 eval 模式的模型。
+    """Train a ``DigitClassifier`` on the full MNIST training set (60,000 images, scaled to [−1, 1]) and return the model in eval mode.
 
-    默认 14×14、1 个 epoch、Adam 1e-3、batch 128，CPU 上十几秒，测试准确率约 0.98；
-    测试准确率存在 ``model.test_accuracy``。用于第 17 周判定"生成的数字被认成了几"。
+    Default: 14×14, 1 epoch, Adam 1e-3, batch 128; a dozen or so seconds on a CPU, test accuracy
+    about 0.98. The test accuracy is stored in ``model.test_accuracy``. Week 17 uses it to judge
+    "which digit was this generated image recognized as".
 
-    **警告**：分类器只在真实数字上训练过，对"四不像"的输入也会给出高置信度——
-    纯高斯噪声会被它以很高的置信度判成同一个类别。所以判定结果必须配合阴性对照与类别熵报告
-    （见 ``classifier_scores``）。
+    **Warning**: the classifier has only seen real digits, and it gives high confidence even to
+    inputs that look like nothing at all: pure Gaussian noise gets classified into one and the same
+    class with very high confidence. So its verdicts must be reported together with a negative
+    control and the class entropy (see ``classifier_scores``).
     """
     g = torch.Generator().manual_seed(seed)
     torch.manual_seed(seed)
@@ -542,21 +593,25 @@ def train_mnist_classifier(size=14, epochs=1, seed=0, device="cpu", verbose=True
         pred = torch.cat([model(xt[i:i + 2000].to(device)).argmax(1).cpu() for i in range(0, len(xt), 2000)])
     model.test_accuracy = float((pred == yt).float().mean())
     if verbose:
-        print(f"判定用分类器（{size}×{size}）测试准确率 {model.test_accuracy:.4f}")
+        print(tr(f"判定用分类器（{size}×{size}）测试准确率 {model.test_accuracy:.4f}",
+                 f"Judging classifier ({size}×{size}) test accuracy {model.test_accuracy:.4f}"))
     return model
 
 
 @torch.no_grad()
 def classifier_scores(clf, x, targets=None):
-    """用分类器给一批图像打分，返回 dict：
+    """Score a batch of images with the classifier. Returns a dict:
 
-    - ``frac_target``：判为目标类别的比例（只有给了 ``targets`` 才有）；
-    - ``mean_confidence``：最大 softmax 概率的平均；``frac_confident``：最大概率 > 0.9 的比例；
-    - ``class_entropy``：**预测类别直方图**的归一化熵 H/ln 10 ∈ [0, 1]——1 表示 10 类被均匀地预测到，
-      0 表示全部判成同一类（纯噪声就是这样）；
-    - ``pred_counts``：10 个类别各被预测了几次。
+    - ``frac_target``: the fraction classified as the target class (only if ``targets`` is given);
+    - ``mean_confidence``: the mean of the top softmax probability; ``frac_confident``: the fraction
+      whose top probability is > 0.9;
+    - ``class_entropy``: the normalized entropy H/ln 10 ∈ [0, 1] of the **histogram of predicted
+      classes**: 1 means all 10 classes are predicted equally often, 0 means everything goes to
+      one class (which is what pure noise does);
+    - ``pred_counts``: how many times each of the 10 classes was predicted.
 
-    图像先截断到 [−1, 1]（分类器只见过这个范围）。高置信度**不**说明样本好：先看阴性对照。
+    Images are first clipped to [−1, 1] (the only range the classifier has seen). High confidence
+    does **not** mean the samples are good: look at the negative control first.
     """
     clf.eval()
     dev = next(clf.parameters()).device
@@ -575,7 +630,7 @@ def classifier_scores(clf, x, targets=None):
 
 @torch.no_grad()
 def within_class_diversity(x, labels):
-    """同类样本两两之间像素 L2 距离的平均（先在每个类内平均，再对类别平均）。越大越多样。"""
+    """Mean pairwise pixel L2 distance between samples of the same class (averaged within each class, then over classes). Larger means more diverse."""
     x = torch.as_tensor(x).float().reshape(len(x), -1).cpu()
     labels = torch.as_tensor(labels).cpu()
     per_class = [torch.pdist(x[labels == c]).mean() for c in labels.unique() if int((labels == c).sum()) > 1]

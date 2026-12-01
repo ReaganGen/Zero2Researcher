@@ -1,7 +1,8 @@
 """Word-level text preprocessing for the IMDB weeks (10, 11, 13, 14).
 
-课程不教但绕不开的部分：把影评切成词、建词表、转成等长的整数矩阵。
-第12周的字符级分词（stoi / itos）由学习者自己写，不在这里。
+The part the course doesn't teach but can't avoid: splitting reviews into words, building a
+vocabulary, and turning them into a fixed-length integer matrix. Week 12's character-level
+tokenization (stoi / itos) is written by the learner and is not here.
 
 Typical use:
     from zero2researcher import text
